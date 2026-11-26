@@ -1563,3 +1563,50 @@ async def test_runner_works_with_an_eager_task_factory() -> None:
         assert not runner._tasks
     finally:
         loop.set_task_factory(previous)
+
+
+async def test_cancelled_waiter_already_purged_by_release() -> None:
+    budget = _Budget(Concurrency(messages=1))
+    assert await budget.acquire("a", 1)
+    cancelled = asyncio.create_task(budget.acquire("a", 1))
+    await asyncio.sleep(0)
+
+    cancelled.cancel()
+    # Releasing before the cancelled task resumes purges its waiter and drops the queue.
+    budget.release("a", 1)
+    with pytest.raises(asyncio.CancelledError):
+        await cancelled
+
+    assert budget._waiters == {}
+    assert await budget.acquire("a", 1)
+
+
+async def test_cancelled_waiter_behind_head_keeps_head_waiting() -> None:
+    budget = _Budget(Concurrency(messages=1))
+    assert await budget.acquire("a", 1)
+    head = asyncio.create_task(budget.acquire("a", 1))
+    behind = asyncio.create_task(budget.acquire("a", 1))
+    await asyncio.sleep(0)
+
+    behind.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await behind
+
+    assert not head.done()
+    budget.release("a", 1)
+    assert await head
+
+
+async def test_waiter_refused_by_close_then_cancelled_releases_nothing() -> None:
+    budget = _Budget(Concurrency(messages=1))
+    assert await budget.acquire("a", 1)
+    waiting = asyncio.create_task(budget.acquire("a", 1))
+    await asyncio.sleep(0)
+
+    # close() refuses the waiter; cancelling before the task resumes must not release.
+    budget.close()
+    waiting.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await waiting
+
+    assert budget.worker.messages == 1

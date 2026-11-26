@@ -890,3 +890,77 @@ async def test_receiver_set_credit(receiver: ReceiverLink) -> None:
 async def test_receiver_set_credit_rejects_negative_credit(receiver: ReceiverLink) -> None:
     with pytest.raises(ValueError, match="credit must be non-negative"):
         await receiver.set_credit(-1)
+
+
+async def test_link_wait_ready_returns_once_attached(sender: SenderLink) -> None:
+    sender._ready.set()
+
+    await sender.wait_ready(timeout=0.01)
+
+    assert not sender._invalidated
+
+
+async def test_link_detach_while_detach_in_flight_sends_nothing(sender: SenderLink) -> None:
+    sender._state_machine.reset(LinkState.DETACH_SENT)
+
+    with patch.object(sender.session, "_remove_link") as remove_link:
+        await sender.detach()
+
+    assert cast(Any, sender.session.connection).sent == []
+    remove_link.assert_called_once_with(sender)
+
+
+async def test_sender_link_flow_without_credit_keeps_credit() -> None:
+    link = SenderLink(Mock(), "name", "addr", 0)
+    link._link_credit = 5
+
+    await link._handle_flow(
+        FlowFrame(
+            handle=0,
+            link_credit=None,
+            next_incoming_id=0,
+            incoming_window=100,
+            next_outgoing_id=0,
+            outgoing_window=100,
+        ),
+    )
+
+    assert link._link_credit == 5
+
+
+async def test_receiver_link_flow_without_echo_sends_nothing(receiver: ReceiverLink) -> None:
+    receiver._state_machine.transition_sync("send_attach")
+    receiver._state_machine.transition_sync("recv_attach")
+    cast(Any, receiver.session.connection).sent.clear()
+
+    await receiver._handle_flow(
+        FlowFrame(
+            next_incoming_id=0,
+            incoming_window=100,
+            next_outgoing_id=0,
+            outgoing_window=100,
+            handle=0,
+            delivery_count=0,
+            link_credit=10,
+        ),
+    )
+
+    assert cast(Any, receiver.session.connection).sent == []
+
+
+def test_receiver_empty_list_body_is_empty_bytes() -> None:
+    assert ReceiverLink._body_to_bytes([]) == b""
+
+
+async def test_receiver_link_release_at_full_prefetch_sends_no_flow(receiver: ReceiverLink) -> None:
+    receiver._state_machine.transition_sync("send_attach")
+    receiver._state_machine.transition_sync("recv_attach")
+    cast(Any, receiver.session.connection).sent.clear()
+    receiver._prefetch = 10
+    receiver._link_credit = 10
+    receiver._credit_pending_delivery_ids.add(7)
+
+    await receiver.release_delivery_credit(7)
+
+    assert receiver.link_credit == 10
+    assert cast(Any, receiver.session.connection).sent == []

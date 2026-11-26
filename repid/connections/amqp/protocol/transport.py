@@ -281,7 +281,7 @@ class AmqpTransport:
             ) from exc
 
         # Configure TCP keepalive
-        if self._config.tcp_keepalive and self._writer:
+        if self._config.tcp_keepalive:
             self._configure_keepalive()
 
         self._metrics.connect_time_ms = (time.monotonic() - start_time) * 1000

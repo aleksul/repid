@@ -387,3 +387,51 @@ async def test_receiver_pool_invalidate() -> None:
     receiver_pool.invalidate()
 
     assert len(receiver_pool._links) == 0
+
+
+def _empty_managed_session() -> ManagedSession:
+    connection = FakeManagedConnection(
+        is_connected=True,
+        session_factory=lambda: FakeSessionForPools(
+            connection=None,
+            sender_links=[],
+            receiver_links=[],
+        ),
+    )
+    return ManagedSession(cast(AmqpConnection, connection))
+
+
+async def test_sender_pool_send_rejects_non_positive_retries() -> None:
+    pool = _empty_managed_session().sender_pool
+
+    with pytest.raises(ValueError, match="max_retries must be at least 1"):
+        await pool.send("/queues/test", b"data", max_retries=0)
+
+
+async def test_sender_pool_send_link_error_before_link_is_cached() -> None:
+    pool = _empty_managed_session().sender_pool
+
+    with (
+        patch.object(pool, "get", side_effect=LinkError("attach failed")),
+        pytest.raises(LinkError, match="attach failed"),
+    ):
+        await pool.send("/queues/test", b"data", max_retries=1)
+
+    assert pool._links == {}
+
+
+async def test_receiver_pool_unsubscribe_unknown_address_is_noop() -> None:
+    pool = _empty_managed_session().receiver_pool
+
+    await pool.unsubscribe("/queues/unknown")
+
+    assert pool._links == {}
+
+
+async def test_managed_session_close_with_only_receiver_pool() -> None:
+    managed = _empty_managed_session()
+    _ = managed.receiver_pool
+
+    await managed.close()
+
+    assert managed._sender_pool is None

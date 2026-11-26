@@ -223,7 +223,10 @@ class SenderPool:
             max_retries: Maximum retry attempts
             **kwargs: Additional arguments passed to link.send()
         """
-        for attempt in range(max_retries):
+        if max_retries < 1:
+            raise ValueError("max_retries must be at least 1.")
+        # Every attempt returns or raises, so the loop never runs out.
+        for attempt in range(max_retries):  # pragma: no branch
             try:
                 link = await self.get(address, name)
                 await link.send(payload, headers=headers, **kwargs)

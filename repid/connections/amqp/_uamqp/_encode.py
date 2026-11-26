@@ -610,7 +610,7 @@ def _encode_map(
     encoded_values = bytearray()
     if isinstance(value, dict):
         items: Iterable[Any] = value.items()
-    elif isinstance(value, Iterable):
+    else:
         items = value
 
     for key, data in items:
@@ -1067,7 +1067,8 @@ def message_to_transfer_frames(  # noqa: C901, PLR0912, PLR0915, PLR0917
     remaining_payload = bytes(payload)
     first = True
 
-    while remaining_payload or first:
+    # An empty payload still yields one frame; the loop breaks after the last chunk.
+    while True:
         # Construct Transfer
         transfer = performatives.TransferFrame(
             handle=handle,

@@ -799,9 +799,10 @@ class Router:
 
         fn_locals: dict[str, Any] | None = None
         current_frame = inspect.currentframe()
-        if current_frame is not None:
+        # Frames are always available on CPython, and this method always has a caller.
+        if current_frame is not None:  # pragma: no branch
             previous_frame = current_frame.f_back
-            if previous_frame is not None:
+            if previous_frame is not None:  # pragma: no branch
                 fn_locals = previous_frame.f_locals
 
         # Validate dependencies early to emit warnings at registration time

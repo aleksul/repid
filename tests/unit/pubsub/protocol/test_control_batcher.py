@@ -458,3 +458,67 @@ async def test_cancel_colliding_with_batch_failure_consumes_batch_error(
         assert not unhandled
     finally:
         loop.set_exception_handler(previous_handler)
+
+
+@pytest.mark.parametrize("operation", ["ack", "modify"])
+async def test_cancelling_caller_withdraws_only_its_operation_from_a_later_batch(
+    client: _FakeProtocolClient,
+    operation: str,
+) -> None:
+    batcher = PubsubControlBatcher(client, flush_interval=100, max_batch_ids=100)
+    await batcher.start()
+
+    def add(subscription: str, ack_id: str) -> asyncio.Task[None]:
+        if operation == "ack":
+            return asyncio.create_task(batcher.add_ack(subscription, ack_id))
+        return asyncio.create_task(batcher.add_modify_deadline(subscription, ack_id, 60))
+
+    # The cancelled operation sits behind another subscription's batch and keeps a sibling.
+    other = add("sub1", "other")
+    kept = add("sub2", "kept")
+    cancelled = add("sub2", "cancelled")
+    await asyncio.sleep(0)
+    cancelled.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await cancelled
+
+    await batcher.stop()
+    await asyncio.gather(other, kept)
+    if operation == "ack":
+        client.acknowledge.assert_any_await("sub2", ["kept"])
+    else:
+        client.modify_ack_deadline.assert_any_await("sub2", ["kept"], 60)
+
+
+@pytest.mark.parametrize("operation", ["ack", "modify"])
+@pytest.mark.parametrize("outcome", ["success", "failure", "cancelled"])
+async def test_executing_batch_leaves_already_resolved_operations_untouched(
+    client: _FakeProtocolClient,
+    operation: str,
+    outcome: str,
+) -> None:
+    rpc = client.acknowledge if operation == "ack" else client.modify_ack_deadline
+    if outcome == "failure":
+        rpc.side_effect = ConnectionError("rpc failed")
+    elif outcome == "cancelled":
+        rpc.side_effect = asyncio.CancelledError()
+    batcher = PubsubControlBatcher(client)
+    batch = _AckBatch() if operation == "ack" else _ModifyBatch(60)
+    loop = asyncio.get_running_loop()
+    resolved: asyncio.Future[None] = loop.create_future()
+    resolved.set_result(None)
+    pending: asyncio.Future[None] = loop.create_future()
+    batch.operations.extend([_Operation("resolved", resolved), _Operation("pending", pending)])
+
+    execute = (
+        batcher._execute_ack_batch("sub1", batch)  # pyrefly: ignore[bad-argument-type]
+        if operation == "ack"
+        else batcher._execute_modify_batch("sub1", batch)  # pyrefly: ignore[bad-argument-type]
+    )
+    with suppress(asyncio.CancelledError):
+        await execute
+
+    assert resolved.result() is None
+    assert pending.done()
+    if not pending.cancelled():
+        pending.exception()

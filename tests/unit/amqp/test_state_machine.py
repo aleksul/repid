@@ -5,6 +5,7 @@ from typing import Any
 from repid.connections.amqp.protocol.states import (
     ConnectionState,
     ConnectionStateMachine,
+    InvalidStateTransitionError,
     LinkStateMachine,
     StateError,
     StateTransition,
@@ -88,3 +89,10 @@ async def test_link_state_machine_is_usable() -> None:
     await lsm.transition("send_detach")
     assert not lsm.is_usable()
     assert not lsm.is_attached()
+
+
+def test_invalid_transition_error_without_valid_triggers() -> None:
+    error = InvalidStateTransitionError(ConnectionState.END, "send_open")
+
+    assert str(error) == "Invalid transition from END via 'send_open'"
+    assert error.valid_triggers == []

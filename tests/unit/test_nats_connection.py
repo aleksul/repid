@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Awaitable, Callable
 from functools import partial
-from typing import Any
+from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import nats
@@ -18,6 +18,7 @@ from repid.connections.abc import MessageAction, ReceivedMessageT
 from repid.connections.nats.message_broker import (
     NatsReceivedMessage,
     NatsServer,
+    NatsSubscriber,
     _delivery_ack_wait,
 )
 from tests.intake import callback_intake
@@ -779,3 +780,90 @@ async def test_nats_held_delivery_survives_pause_and_returns_on_close(close: boo
                 callback.assert_awaited_once()
     finally:
         await subscriber.close()
+
+
+async def test_nats_pause_during_inbox_check_skips_rebind() -> None:
+    server, js, first_sub = _server_with_durable()
+    original = js.consumer_info.side_effect("stream", "jobs_group")
+    original.push_bound = False
+    winner: MagicMock = js.consumer_info.side_effect("stream", "jobs_group")
+    winner.config.deliver_subject = "winner"
+    js.add_consumer.return_value = original
+    lookups = 0
+
+    async def consumer_info(_stream: str, _durable: str) -> MagicMock:
+        nonlocal lookups
+        lookups += 1
+        if lookups == 1:
+            raise NotFoundError()
+        # Pausing while the inbox is checked drops the subscription first.
+        await subscriber.pause()
+        return winner
+
+    js.consumer_info.side_effect = consumer_info
+    subscriber = await server.subscribe(
+        intake=callback_intake({"jobs": AsyncMock()}),
+    )
+    try:
+        async with asyncio.timeout(1):
+            while lookups < 2 or subscriber.is_active:
+                await asyncio.sleep(0)
+            await asyncio.sleep(0)
+        js.subscribe_bind.assert_awaited_once()
+        first_sub.unsubscribe.assert_awaited_once()
+    finally:
+        await subscriber.close()
+
+
+async def test_nats_cancelled_resume_after_newer_pause_does_not_pause_again() -> None:
+    server, js, initial = _server_with_durable()
+    original_consumer_info: Callable[[str, str], MagicMock] = js.consumer_info.side_effect
+    subscriber = await server.subscribe(intake=callback_intake({"jobs": AsyncMock()}))
+    looking_up = asyncio.Event()
+
+    async def lookup(_stream: str, _durable: str) -> MagicMock:
+        looking_up.set()
+        await asyncio.Future()
+        raise AssertionError("unreachable")
+
+    try:
+        async with asyncio.timeout(1):
+            while js.subscribe_bind.await_count < 1:
+                await asyncio.sleep(0)
+            await subscriber.pause()
+            js.consumer_info.side_effect = lookup
+            resuming = asyncio.create_task(subscriber.resume())
+            await looking_up.wait()
+            await subscriber.pause()
+            with patch.object(subscriber, "pause", AsyncMock()) as pause:
+                resuming.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await resuming
+            pause.assert_not_awaited()
+            assert not subscriber.is_active
+            js.consumer_info.side_effect = original_consumer_info
+    finally:
+        await subscriber.close()
+    initial.unsubscribe.assert_awaited()
+
+
+async def test_nats_cancelled_binding_does_not_raise_from_callback() -> None:
+    server, _, _ = _server_with_durable()
+    subscriber = cast(
+        NatsSubscriber,
+        await server.subscribe(intake=callback_intake({"jobs": AsyncMock()})),
+    )
+
+    async def bind() -> None:
+        await asyncio.Future()
+
+    binding = asyncio.create_task(bind())
+    subscriber._bindings.add(binding)
+    binding.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await binding
+
+    subscriber._binding_done(binding)
+
+    assert binding not in subscriber._bindings
+    await subscriber.close()

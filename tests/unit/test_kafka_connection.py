@@ -925,3 +925,67 @@ async def test_kafka_poll_size_follows_open_topics(
             intake.charge(topic, 0)
     subscriber = KafkaSubscriber(MagicMock(), MagicMock(), intake)
     assert subscriber._fetch_size() == expected
+
+
+async def test_kafka_start_without_channels_skips_subscription() -> None:
+    async def getmany(**_: object) -> dict[TopicPartition, list[MagicMock]]:
+        await asyncio.Future()
+        return {}
+
+    consumer = MagicMock(
+        start=AsyncMock(),
+        stop=AsyncMock(),
+        getmany=AsyncMock(side_effect=getmany),
+        assignment=Mock(return_value=set()),
+        paused=Mock(return_value=set()),
+    )
+    subscriber = KafkaSubscriber(MagicMock(), consumer, callback_intake({}))
+
+    await subscriber.start()
+    await subscriber.close()
+
+    consumer.subscribe.assert_not_called()
+    consumer.start.assert_awaited_once()
+
+
+async def test_kafka_revoking_an_untracked_partition_is_a_noop() -> None:
+    consumer = MagicMock(stop=AsyncMock())
+    subscriber = KafkaSubscriber(MagicMock(), consumer, callback_intake({}))
+    tracked = TopicPartition("topic", 0)
+    state = _PartitionDeliveryState(offsets={1: False})
+    subscriber._partitions[tracked] = state
+
+    subscriber.on_partitions_revoked({TopicPartition("topic", 1)})
+
+    assert subscriber._partitions == {tracked: state}
+    assert state.owned
+    await subscriber.close()
+
+
+async def test_kafka_failed_settlement_of_completed_offset_is_not_abandoned() -> None:
+    consumer = MagicMock(stop=AsyncMock())
+    subscriber = KafkaSubscriber(MagicMock(), consumer, callback_intake({}))
+    tp = TopicPartition("topic", 0)
+    state = _PartitionDeliveryState()
+    subscriber._track_offsets(state, [10])
+    record = MagicMock(topic="topic", partition=0, offset=10, value=b"job", headers=None)
+    message = subscriber._make_message(record, tp, state)
+
+    state.offsets[10] = True
+    assert message._on_settlement_failed is not None
+    message._on_settlement_failed()
+
+    assert state.abandoned == set()
+    await subscriber.close()
+
+
+async def test_kafka_cancelled_settlement_has_no_error_to_retrieve() -> None:
+    async def settle() -> None:
+        await asyncio.Future()
+
+    task = asyncio.create_task(settle())
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    KafkaReceivedMessage._retrieve_settlement_error(task)

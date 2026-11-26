@@ -85,7 +85,8 @@ async def _execute_and_confirm(
                 actor.on_error if isinstance(actor.on_error, str) else actor.on_error(exc)
             )
             await _apply_confirmation_action(message, error_action)
-        elif actor.confirmation_mode == "always_ack":
+        # ack_first settles before execution, so it re-raises above.
+        elif actor.confirmation_mode == "always_ack":  # pragma: no branch
             await message.ack()
         raise
 

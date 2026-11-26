@@ -470,3 +470,39 @@ def test_amqp_transport_keepalive_no_socket() -> None:
         patch.object(mock_writer, "get_extra_info", Mock(return_value=None)),
     ):
         transport._configure_keepalive()
+
+
+async def test_transport_connect_without_keepalive_and_close_twice() -> None:
+    writer = FakeStreamWriter()
+    reader = FakeStreamReader(bytearray())
+
+    async def fake_open_connection(*_args: Any, **_kwargs: Any) -> tuple[Any, Any]:
+        return reader, writer
+
+    transport = AmqpTransport(TransportConfig(host="localhost", port=5672, tcp_keepalive=False))
+    with (
+        patch.object(asyncio, "open_connection", fake_open_connection),
+        patch.object(transport, "_configure_keepalive") as configure,
+    ):
+        await transport.connect()
+
+    configure.assert_not_called()
+    await transport.close()
+    # Closing again finds no writer and does nothing.
+    await transport.close()
+    assert transport.is_connected is False
+
+
+def test_amqp_transport_keepalive_other_platform_only_enables_keepalive() -> None:
+    transport = AmqpTransport(TransportConfig(host="localhost", port=5672))
+    mock_socket = Mock()
+    mock_writer = FakeStreamWriter()
+
+    with (
+        patch.object(transport, "_writer", mock_writer),
+        patch.object(mock_writer, "get_extra_info", Mock(return_value=mock_socket)),
+        patch.object(sys, "platform", "win32"),
+    ):
+        transport._configure_keepalive()
+
+    mock_socket.setsockopt.assert_called_once_with(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)

@@ -306,3 +306,25 @@ def test_deserialize_extra_types_unknown_fields() -> None:
     str_resp = proto.StreamingPullResponse.deserialize(base_str_resp + unknown_field)
     assert len(str_resp.received_messages) == 1
     assert str_resp.received_messages[0].ack_id == "a"
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        proto.PublishRequest(),
+        proto.ReceivedMessage(),
+        proto.AcknowledgeRequest(),
+        proto.ModifyAckDeadlineRequest(),
+        proto.StreamingPullRequest(),
+    ],
+    ids=lambda message: type(message).__name__,
+)
+def test_default_fields_are_omitted_from_wire_format(
+    message: proto.PublishRequest
+    | proto.ReceivedMessage
+    | proto.AcknowledgeRequest
+    | proto.ModifyAckDeadlineRequest
+    | proto.StreamingPullRequest,
+) -> None:
+    # Proto3 leaves out scalar fields that hold their default value.
+    assert message.serialize() == b""

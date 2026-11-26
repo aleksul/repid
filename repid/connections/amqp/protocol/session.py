@@ -407,12 +407,11 @@ class Session:
                 self._remote_incoming_window_available.set()
             else:
                 self._remote_incoming_window_available.clear()
-        if flow.next_outgoing_id is not None:
-            self._remote_outgoing_window = self._remaining_window(
-                flow.next_outgoing_id or 0,
-                flow.outgoing_window or 0,
-                self._next_incoming_id,
-            )
+        self._remote_outgoing_window = self._remaining_window(
+            flow.next_outgoing_id,
+            flow.outgoing_window,
+            self._next_incoming_id,
+        )
 
         # Dispatch to link if handle specified
         if flow.handle is not None and flow.handle in self._links_by_remote_handle:

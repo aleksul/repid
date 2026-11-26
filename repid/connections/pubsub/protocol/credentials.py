@@ -74,10 +74,9 @@ class GoogleDefaultCredentials:
         self._credentials = await asyncio.to_thread(self._get_default)
         self._initialized = True
 
-    def _refresh(self) -> None:
-        if self._credentials is not None:
-            request = google.auth.transport.requests.Request()
-            self._credentials.refresh(request)
+    @staticmethod
+    def _refresh(credentials: google.auth.credentials.Credentials) -> None:
+        credentials.refresh(google.auth.transport.requests.Request())
 
     async def ensure_valid(self) -> None:
         """Check if credentials are expired and refresh if needed."""
@@ -88,7 +87,7 @@ class GoogleDefaultCredentials:
             raise RuntimeError("Credentials are not initialized.")
 
         if self._credentials.expired or not self._credentials.valid:
-            await asyncio.to_thread(self._refresh)
+            await asyncio.to_thread(self._refresh, self._credentials)
 
     def get_token(self) -> str | None:
         """Get the current access token."""

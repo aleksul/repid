@@ -136,7 +136,8 @@ class KafkaSubscriber(ConsumerRebalanceListener, SubscriberT):
 
     async def _consume_loop(self) -> None:
         try:
-            while not self._closed:
+            # close() sets _closed and cancels this task without yielding in between.
+            while not self._closed:  # pragma: no branch
                 # Poll even while paused so admitted work keeps its assignment.
                 self._update_intake()
                 result = await self._consumer.getmany(
@@ -307,7 +308,8 @@ class KafkaSubscriber(ConsumerRebalanceListener, SubscriberT):
             state.generations.pop(offset, None)
 
     def _commit_finished(self, state: _PartitionDeliveryState, task: asyncio.Task[None]) -> None:
-        if state.commit is task:
+        # Done callbacks run before the committer's wait returns, so no newer commit exists yet.
+        if state.commit is task:  # pragma: no branch
             state.commit = None
         self._background_tasks.discard(task)
         if not task.cancelled():

@@ -135,3 +135,22 @@ async def test_event_data_with_details() -> None:
     assert new_data.details["host"] == "localhost"
     assert new_data.details["port"] == 5672
     assert new_data.event == ConnectionEvent.CONNECTED
+
+
+def test_event_emitter_off_ignores_unregistered_handlers() -> None:
+    emitter = EventEmitter()
+    called: list[EventData] = []
+
+    def handler(data: EventData) -> None:
+        called.append(data)
+
+    def other(data: EventData) -> None:  # noqa: ARG001
+        raise AssertionError("never registered")
+
+    emitter.on(ConnectionEvent.CONNECTED, handler)
+    emitter.on_all(handler)
+    emitter.off(ConnectionEvent.CONNECTED, other)
+    emitter.off_all(other)
+    emitter.emit_sync(EventData(ConnectionEvent.CONNECTED))
+
+    assert len(called) == 2

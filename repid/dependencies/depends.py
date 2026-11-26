@@ -80,7 +80,8 @@ class Depends:
             self._fn,
             eval_str=True,
             locals=self._fn_locals,
-            globals=self._fn.__globals__,
+            # asyncify wraps sync functions; resolve names in the user's module, not ours.
+            globals=inspect.unwrap(self._fn).__globals__,
         )
 
         for p in signature.parameters.values():

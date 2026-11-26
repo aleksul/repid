@@ -34,12 +34,12 @@ __all__ = [
 ]
 
 
-if is_installed("redis"):
+if is_installed("redis"):  # pragma: no branch
     from repid.connections.redis import RedisServer
 
     __all__ += ["RedisServer"]
 
-if is_installed("aiokafka"):
+if is_installed("aiokafka"):  # pragma: no branch
     from repid.connections.kafka import KafkaServer
 
     __all__ += ["KafkaServer"]
@@ -54,17 +54,17 @@ except ImportError:  # pragma: no cover
 else:
     imported_pubsub = True
 
-if imported_pubsub:
+if imported_pubsub:  # pragma: no branch
     from repid.connections.pubsub import PubsubServer
 
     __all__ += ["PubsubServer"]
 
-if is_installed("nats"):
+if is_installed("nats"):  # pragma: no branch
     from repid.connections.nats import NatsServer
 
     __all__ += ["NatsServer"]
 
-if is_installed("aiobotocore"):
+if is_installed("aiobotocore"):  # pragma: no branch
     from repid.connections.sqs import SqsServer
 
     __all__ += ["SqsServer"]

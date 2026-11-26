@@ -316,7 +316,8 @@ class NatsSubscriber(SubscriberT):
     async def _start(self, generation: object) -> None:
         try:
             await self._subscribe_channels(generation)
-            while not self._closed:
+            # close() normally cancels this task before the loop sees _closed.
+            while not self._closed:  # pragma: no branch
                 await asyncio.sleep(1)
         except asyncio.CancelledError:
             pass

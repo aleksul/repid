@@ -358,3 +358,24 @@ async def test_settlement_after_failed_dlq_delete_only_deletes(retry: str) -> No
     server._client.send_message.assert_awaited_once()
     assert server._client.delete_message.await_count == 2
     server._client.change_message_visibility.assert_not_awaited()
+
+
+def test_attributes_without_string_values_are_ignored() -> None:
+    message = SqsReceivedMessage(
+        server=_server(),
+        channel="orders",
+        queue_url="orders-url",
+        msg={
+            "ReceiptHandle": "receipt",
+            "Body": "payload",
+            "MessageAttributes": {
+                "content-type": {"DataType": "Binary", "BinaryValue": b"text/plain"},
+                "x-binary": {"DataType": "Binary", "BinaryValue": b"\x00"},
+                "x-text": {"DataType": "String", "StringValue": "value"},
+            },
+        },
+        visibility_timeout=30,
+    )
+
+    assert message.headers == {"x-text": "value"}
+    assert message.content_type is None

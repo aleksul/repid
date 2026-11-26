@@ -9,8 +9,9 @@ import pytest
 from repid import Concurrency
 from repid.connections.abc import ReceivedMessageT
 from repid.connections.sqs import SqsServer
+from repid.connections.sqs.message import SqsReceivedMessage
 from repid.connections.sqs.subscriber import SqsSubscriber
-from tests.intake import callback_intake
+from tests.intake import callback_intake, idle_intake
 
 if TYPE_CHECKING:
     from types_aiobotocore_sqs.type_defs import MessageTypeDef
@@ -576,3 +577,88 @@ async def test_close_waits_for_held_receipts_to_return() -> None:
         ReceiptHandle="receipt",
         VisibilityTimeout=0,
     )
+
+
+async def test_sqs_skips_messages_that_fail_to_build(caplog: pytest.LogCaptureFixture) -> None:
+    started: asyncio.Queue[str | None] = asyncio.Queue()
+    batches = iter((["bad", "good"],))
+
+    async def receive(**_: object) -> dict[str, list[MessageTypeDef]]:
+        if (batch := next(batches, None)) is not None:
+            return {"Messages": [{"MessageId": r, "ReceiptHandle": r} for r in batch]}
+        await asyncio.Event().wait()
+        return {}
+
+    async def callback(message: ReceivedMessageT) -> None:
+        started.put_nowait(message.message_id)
+
+    def build(*args: object) -> SqsReceivedMessage:
+        raw = cast("MessageTypeDef", args[3])
+        if raw.get("MessageId") == "bad":
+            raise ValueError("broken message")
+        return SqsReceivedMessage(*args)  # pyrefly: ignore[bad-argument-type]
+
+    server = SqsServer(receive_wait_time_seconds=1)
+    server._client = MagicMock(
+        receive_message=AsyncMock(side_effect=receive),
+        change_message_visibility=AsyncMock(),
+        delete_message=AsyncMock(),
+    )
+    with (
+        patch.object(server, "_get_queue_url", return_value="queue-url"),
+        patch("repid.connections.sqs.subscriber.SqsReceivedMessage", side_effect=build),
+    ):
+        subscriber = await server.subscribe(
+            intake=callback_intake({"a": callback}, Concurrency(messages=2)),
+        )
+        try:
+            assert await asyncio.wait_for(started.get(), 1) == "good"
+        finally:
+            await subscriber.close()
+
+    assert "message.creation_error" in caplog.text
+
+
+async def test_sqs_polls_again_when_intake_already_has_room() -> None:
+    requested = asyncio.Event()
+
+    async def receive(**_: object) -> dict[str, list[MessageTypeDef]]:
+        requested.set()
+        await asyncio.Event().wait()
+        return {}
+
+    server = SqsServer(receive_wait_time_seconds=1)
+    server._client = MagicMock(receive_message=AsyncMock(side_effect=receive))
+    real_count = SqsSubscriber._receive_count
+    reported_full = False
+
+    def receive_count(self: SqsSubscriber, channel: str) -> int:
+        # Report no room once while the intake is ready, as a racing release would.
+        nonlocal reported_full
+        if not reported_full:
+            reported_full = True
+            return 0
+        return real_count(self, channel)
+
+    with (
+        patch.object(server, "_get_queue_url", return_value="queue-url"),
+        patch.object(SqsSubscriber, "_receive_count", receive_count),
+    ):
+        subscriber = await server.subscribe(intake=idle_intake(["a"], Concurrency(messages=1)))
+        try:
+            await asyncio.wait_for(requested.wait(), 1)
+        finally:
+            await subscriber.close()
+
+
+async def test_sqs_pause_twice_is_idempotent() -> None:
+    server = SqsServer(receive_wait_time_seconds=1)
+    server._client = MagicMock(receive_message=AsyncMock(return_value={}))
+    with patch.object(server, "_get_queue_url", return_value="queue-url"):
+        subscriber = await server.subscribe(intake=idle_intake(["a"]))
+        try:
+            await subscriber.pause()
+            await subscriber.pause()
+            assert not cast(SqsSubscriber, subscriber)._paused_event.is_set()
+        finally:
+            await subscriber.close()

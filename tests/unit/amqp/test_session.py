@@ -905,3 +905,73 @@ async def test_session_create_sender_not_ready(_mock_wait_ready: MagicMock) -> N
 
     with pytest.raises((SessionError, asyncio.TimeoutError)):
         await session.create_sender("queue", name="test-sender")
+
+
+async def test_session_wait_for_remote_incoming_window_returns_when_flow_opens_it() -> None:
+    session = Session(cast(AmqpConnection, FakeConnection()), channel=1)
+    # With room available it returns at once.
+    session._remote_incoming_window = 1
+    await session.wait_for_remote_incoming_window(timeout=0.01)
+
+    session._remote_incoming_window = 0
+    waiting = asyncio.create_task(session.wait_for_remote_incoming_window(timeout=1))
+    await asyncio.sleep(0)
+    await session._handle_flow(
+        FlowFrame(next_incoming_id=0, incoming_window=5, next_outgoing_id=0, outgoing_window=100),
+    )
+    await waiting
+
+    assert session._remote_incoming_window == 5
+    assert session._remote_incoming_window_available.is_set()
+
+
+async def test_session_flow_without_next_incoming_id_keeps_remote_incoming_window() -> None:
+    session = Session(cast(AmqpConnection, FakeConnection()), channel=1)
+    window = session._remote_incoming_window
+
+    await session._handle_flow(FlowFrame(incoming_window=0, next_outgoing_id=4, outgoing_window=10))
+
+    assert session._remote_incoming_window == window
+    assert session._remote_outgoing_window == 10
+
+
+async def test_session_unmapped_incoming_window_growth_sends_no_flow() -> None:
+    connection = FakeConnection()
+    session = Session(cast(AmqpConnection, connection), channel=1)
+
+    await session._ensure_incoming_window(session._incoming_window + 10)
+
+    assert connection.sent == []
+
+
+async def test_session_end_before_mapped_sends_no_end_frame() -> None:
+    connection = FakeConnection()
+    session = Session(cast(AmqpConnection, connection), channel=1)
+    await session._state_machine.transition("send_begin")
+
+    await session.end()
+
+    assert not any(isinstance(frame, EndFrame) for _, frame in connection.sent)
+
+
+async def test_session_end_reply_after_own_end_is_not_answered() -> None:
+    connection = FakeConnection()
+    session = Session(cast(AmqpConnection, connection), channel=1)
+    session._state_machine.reset(SessionState.END_SENT)
+
+    await session.handle_performative(EndFrame())
+
+    assert connection.sent == []
+    assert session._state_machine.state == SessionState.UNMAPPED
+
+
+async def test_session_disposition_from_remote_sender_is_not_dispatched() -> None:
+    session = Session(cast(AmqpConnection, FakeConnection()), channel=1)
+    sender = SenderLink(session, "sender", "address", 0)
+    settlement: asyncio.Future[DeliveryState | None] = asyncio.Future()
+    sender._unsettled[3] = settlement
+    session._links["sender"] = sender
+
+    await session._handle_disposition(DispositionFrame(role=False, first=3, settled=True))
+
+    assert not settlement.done()

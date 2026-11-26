@@ -15,6 +15,7 @@ from repid.connections.amqp._uamqp import _encode as encode
 from repid.connections.amqp._uamqp import performatives
 from repid.connections.amqp._uamqp._decode import (
     _construct_described_value,
+    _construct_message,
     bytes_to_performative,
     decode_frame,
     transfer_frames_to_message,
@@ -815,3 +816,56 @@ def test_performative_to_bytes() -> None:
     perf = performatives.OpenFrame(container_id="test")
     data = encode.performative_to_bytes(perf)
     assert len(data) > 8
+
+
+def test_encode_string_accepts_bytes() -> None:
+    output = bytearray()
+    encode._encode_string(output, b"abc")
+    assert bytes(output) == b"\xa1\x03abc"
+
+
+def test_encode_empty_list_without_constructor_writes_nothing() -> None:
+    output = bytearray()
+    encode._encode_list(output, [], with_constructor=False)
+    assert output == bytearray()
+
+
+@dataclass
+class _FieldsSample:
+    plain: int
+    documented: Annotated[int, "not an AMQP annotation"]
+    typed: Annotated[int, "first", AMQPTAnnotation(AMQPTypes.uint)]
+
+
+def test_performative_fields_without_amqp_annotation_have_no_type() -> None:
+    assert encode._get_performative_fields(_FieldsSample) == [
+        ("plain", None),
+        ("documented", None),
+        ("typed", AMQPTypes.uint),
+    ]
+
+
+def test_empty_message_round_trips_without_body_sections() -> None:
+    frames = list(encode.message_to_transfer_frames(Message(), max_frame_size=1024, handle=1))
+
+    assert len(frames) == 1
+    assert frames[0].payload == b""
+
+
+def test_decode_collects_sequences_and_skips_unknown_sections() -> None:
+    payload = bytearray()
+    for frame in encode.message_to_transfer_frames(
+        Message(sequence=[[1], [2]]),
+        max_frame_size=1024,
+        handle=1,
+    ):
+        payload.extend(frame.payload or b"")
+    # A section with an unrecognized descriptor is ignored.
+    payload.extend(b"\x00")
+    encode._encode_ulong(payload, 0x00000079)
+    encode._encode_unknown(payload, "ignored")
+
+    message = _construct_message(bytes(payload))
+
+    assert message.sequence == [[1], [2]]
+    assert message.footer is None

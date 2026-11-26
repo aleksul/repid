@@ -78,6 +78,7 @@ exclude_lines = [
 fail_under = 100
 
 [tool.coverage.run]
+branch = true
 omit = ["repid/connections/rabbitmq/protocols.py", "repid/connections/kafka/protocols.py"]
 source = ["repid"]
 

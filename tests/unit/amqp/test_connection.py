@@ -1759,3 +1759,157 @@ async def test_connection_close_cancels_heartbeat_task() -> None:
 
         assert mock_task.cancelled()
         assert conn._heartbeat_task is None
+
+
+async def test_connection_connect_after_stop_does_nothing() -> None:
+    conn = AmqpConnection(ConnectionConfig(host="localhost", port=5672))
+    conn._stop_event.set()
+
+    with patch.object(conn, "_do_connect", new_callable=AsyncMock) as do_connect:
+        await conn.connect()
+
+    do_connect.assert_not_awaited()
+
+
+async def test_connection_do_amqp_open_keeps_defaults_when_remote_omits_limits() -> None:
+    connection = AmqpConnection(ConnectionConfig(host="example.com"))
+    max_frame_size = connection._remote_max_frame_size
+    channel_max = connection._remote_channel_max
+    transport = FakeTransport(
+        protocol_headers=[AMQP_HEADER],
+        frames=[
+            (
+                0,
+                # Decoded frames leave fields the peer omitted as None.
+                OpenFrame(
+                    container_id="remote",
+                    max_frame_size=None,  # pyrefly: ignore[bad-argument-type]
+                    channel_max=None,  # pyrefly: ignore[bad-argument-type]
+                ),
+            ),
+        ],
+    )
+
+    with patch.object(connection, "_transport", transport):
+        await connection._do_amqp_open()
+
+    assert connection._remote_max_frame_size == max_frame_size
+    assert connection._remote_channel_max == channel_max
+
+
+async def test_connection_close_before_open_skips_close_frame() -> None:
+    conn = AmqpConnection(ConnectionConfig(host="localhost", port=5672))
+    conn._state_machine._state = ConnectionState.HDR_SENT
+
+    with (
+        patch.object(conn._transport, "send_performative", new_callable=AsyncMock) as send,
+        patch.object(conn._transport, "close", new_callable=AsyncMock),
+    ):
+        await conn.close()
+
+    send.assert_not_awaited()
+    assert conn.state == ConnectionState.ERROR
+
+
+async def test_connection_close_after_remote_close_ends_cleanly() -> None:
+    conn = AmqpConnection(ConnectionConfig(host="localhost", port=5672))
+    conn._state_machine._state = ConnectionState.CLOSE_RCVD
+
+    with (
+        patch.object(conn._transport, "send_performative", new_callable=AsyncMock) as send,
+        patch.object(conn._transport, "close", new_callable=AsyncMock),
+    ):
+        await conn.close()
+
+    send.assert_awaited_once()
+    assert conn.state == ConnectionState.END
+
+
+@pytest.mark.parametrize("error", [ConnectionClosedError("EOF"), RuntimeError("Error")])
+async def test_connection_read_loop_error_after_stop_keeps_state(error: Exception) -> None:
+    conn = AmqpConnection(ConnectionConfig(host="localhost", port=5672))
+    conn._state_machine._state = ConnectionState.OPENED
+
+    async def read_frame() -> tuple[int, Any]:
+        # close() stops the connection while a read is in flight.
+        conn._stop_event.set()
+        raise error
+
+    with patch.object(conn._transport, "read_frame", side_effect=read_frame):
+        await conn._read_loop()
+
+    assert conn.state == ConnectionState.OPENED
+
+
+async def test_connection_handle_performative_resolves_only_matching_pending_waiters() -> None:
+    conn = AmqpConnection(ConnectionConfig(host="localhost", port=5672))
+    loop = asyncio.get_running_loop()
+    unmatched: asyncio.Future[Any] = loop.create_future()
+    already_done: asyncio.Future[Any] = loop.create_future()
+    already_done.set_result("earlier")
+    conn._waiters.extend(
+        [
+            (lambda *_: False, unmatched),
+            (lambda *_: True, already_done),
+        ],
+    )
+
+    await conn._handle_performative(0, OpenFrame(container_id="remote"))
+
+    assert not unmatched.done()
+    assert already_done.result() == "earlier"
+    assert conn._waiters == [(conn._waiters[0][0], unmatched)]
+
+
+async def test_connection_handle_frame_error_after_stop_when_not_usable() -> None:
+    conn = AmqpConnection(ConnectionConfig(host="localhost", port=5672))
+    conn._state_machine._state = ConnectionState.HDR_SENT
+    conn._stop_event.set()
+
+    with patch.object(conn._transport, "send_performative", new_callable=AsyncMock) as send:
+        await conn._handle_frame_error(FrameError("bad frame"))
+
+    send.assert_not_awaited()
+    assert conn.state == ConnectionState.HDR_SENT
+
+
+async def test_connection_handle_close_after_own_close_does_not_reply() -> None:
+    conn = AmqpConnection(ConnectionConfig(host="localhost", port=5672))
+    conn._state_machine._state = ConnectionState.CLOSE_SENT
+
+    with (
+        patch.object(conn._transport, "send_performative", new_callable=AsyncMock) as send,
+        patch.object(conn._transport, "close", new_callable=AsyncMock),
+    ):
+        await conn._handle_close(CloseFrame())
+
+    send.assert_not_awaited()
+
+
+async def test_connection_create_session_skips_used_channels() -> None:
+    conn = AmqpConnection(ConnectionConfig(host="localhost", port=5672))
+    conn._state_machine._state = ConnectionState.OPENED
+    conn._remote_channel_max = 3
+    for channel in (0, 1):
+        conn._sessions[channel] = FakeSession(  # pyrefly: ignore[unsupported-operation]
+            connection=FakeConnection(),
+            channel=channel,
+        )
+
+    with patch.object(Session, "begin", new_callable=AsyncMock):
+        session = await conn.create_session()
+
+    assert session.channel == 2
+    assert conn._next_channel == 3
+
+
+async def test_connection_remove_session_keeps_other_sessions() -> None:
+    conn = AmqpConnection(ConnectionConfig(host="localhost", port=5672))
+    kept = FakeSession(connection=FakeConnection(), channel=1)
+    removed = FakeSession(connection=FakeConnection(), channel=2)
+    conn._sessions[1] = kept  # pyrefly: ignore[unsupported-operation]
+    conn._sessions[2] = removed  # pyrefly: ignore[unsupported-operation]
+
+    conn._remove_session(2)
+
+    assert conn._sessions == {1: kept}

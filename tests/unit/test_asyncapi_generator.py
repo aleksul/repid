@@ -1903,3 +1903,104 @@ def test_asyncapi_generator_actor_name_with_only_separators_uses_fallback_keys()
             "messages": [{"$ref": "#/channels/default/messages/message"}],
         },
     }
+
+
+def test_asyncapi_generator_skips_external_docs_without_url() -> None:
+    app = Repid(tags=[Tag(name="app-tag", external_docs=ExternalDocs(url=""))])
+    app.messages.register_operation(
+        operation_id="op",
+        channel="ch",
+        messages=[MessageSchema(name="msg", external_docs=ExternalDocs(url=""))],
+    )
+
+    schema = app.generate_asyncapi_schema()
+
+    assert schema["components"]["tags"]["app-tag"] == {"name": "app-tag"}
+    assert "externalDocs" not in schema["components"]["messages"]["msg"]
+
+
+def test_asyncapi_generator_skips_unnamed_tags() -> None:
+    app = Repid(tags=[Tag(name="")])
+    app.messages.register_operation(
+        operation_id="op",
+        channel="ch",
+        messages=[MessageSchema(name="msg", tags=(Tag(name=""),))],
+    )
+
+    schema = app.generate_asyncapi_schema()
+
+    assert "tags" not in schema["info"]
+    assert "tags" not in schema["components"]["messages"]["msg"]
+
+
+def test_asyncapi_generator_message_without_payload() -> None:
+    app = Repid()
+    app.messages.register_operation(
+        operation_id="op",
+        channel="ch",
+        messages=[MessageSchema(name="msg", headers={"type": "object"})],
+    )
+
+    schema = app.generate_asyncapi_schema()
+
+    assert schema["components"]["messages"]["msg"] == {
+        "name": "msg",
+        "headers": {"type": "object"},
+    }
+
+
+def test_asyncapi_generator_actor_message_schema_without_bindings() -> None:
+    app = Repid()
+    router = Router()
+
+    @router.actor(message_schema=ActorMessageMetadata(title="Title"))
+    async def my_actor() -> None:
+        pass
+
+    app.include_router(router)
+
+    schema = app.generate_asyncapi_schema()
+
+    assert "bindings" not in schema["components"]["messages"]["my_actor"]
+
+
+def test_asyncapi_generator_empty_contact_is_omitted() -> None:
+    app = Repid(contact=Contact())
+
+    schema = app.generate_asyncapi_schema()
+
+    assert "contact" not in schema["info"]
+
+
+def test_asyncapi_generator_merges_operation_messages_into_actor_channel() -> None:
+    app = Repid()
+    router = Router()
+
+    @router.actor(channel="shared")
+    async def my_actor() -> None:
+        pass
+
+    app.include_router(router)
+    app.messages.register_operation(
+        operation_id="elsewhere_op",
+        channel="elsewhere",
+        messages=[MessageSchema(name="elsewhere_msg")],
+    )
+    shared_msg = MessageSchema(name="shared_msg")
+    app.messages.register_operation(
+        operation_id="first_op",
+        channel="shared",
+        messages=[shared_msg],
+    )
+    app.messages.register_operation(
+        operation_id="second_op",
+        channel="shared",
+        messages=[shared_msg],
+    )
+
+    schema = app.generate_asyncapi_schema()
+
+    # The message shared by both operations is listed on the channel once.
+    messages = schema["channels"]["shared"]["messages"]  # pyrefly: ignore[unsupported-operation, bad-typed-dict-key]
+    assert len(messages) == 2
+    assert messages["my_actor"] == {"$ref": "#/components/messages/my_actor"}

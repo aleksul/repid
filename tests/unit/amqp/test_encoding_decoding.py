@@ -4,6 +4,7 @@ import datetime as dt
 import decimal
 import struct
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum
 from typing import Annotated, Any, ClassVar
@@ -11,6 +12,7 @@ from unittest.mock import patch
 
 import pytest
 
+from repid.connections.amqp._uamqp import _decode as decode
 from repid.connections.amqp._uamqp import _encode as encode
 from repid.connections.amqp._uamqp import performatives
 from repid.connections.amqp._uamqp._decode import (
@@ -869,3 +871,179 @@ def test_decode_collects_sequences_and_skips_unknown_sections() -> None:
 
     assert message.sequence == [[1], [2]]
     assert message.footer is None
+
+
+@pytest.mark.parametrize("tag_size", [0, 1, 32, 300])
+def test_transfer_overhead_bound_covers_the_widest_fields(tag_size: int) -> None:
+    widest = performatives.TransferFrame(
+        handle=2**32 - 1,
+        delivery_id=2**32 - 1,
+        delivery_tag=b"t" * tag_size,
+        message_format=2**32 - 1,
+        settled=True,
+        more=True,
+        rcv_settle_mode=255,
+        resume=True,
+        aborted=True,
+        batchable=True,
+    )
+
+    overhead = len(performative_to_bytes(widest))
+
+    assert overhead <= encode._TRANSFER_OVERHEAD_BOUND + tag_size
+
+
+@pytest.mark.parametrize("rcv_settle_mode", [None, 1])
+def test_message_that_fits_one_frame_fills_it_exactly(rcv_settle_mode: int | None) -> None:
+    payload_size = 400
+    frames = list(
+        message_to_transfer_frames(
+            Message(data=[b"x" * payload_size]),
+            max_frame_size=512,
+            handle=0,
+            delivery_tag=b"1",
+            delivery_id=1,
+            more=True,
+            rcv_settle_mode=rcv_settle_mode,
+        ),
+    )
+
+    assert len(frames) == 1
+    assert frames[0].more is True
+    assert frames[0].rcv_settle_mode == rcv_settle_mode
+    assert len(performative_to_bytes(frames[0])) <= 512
+    assert transfer_frames_to_message(frames).data == [b"x" * payload_size]
+
+
+def test_message_rejects_an_rcv_settle_mode_beyond_a_ubyte() -> None:
+    with pytest.raises(ValueError, match="Unsigned byte"):
+        list(
+            message_to_transfer_frames(
+                Message(data=[b"x"]),
+                max_frame_size=512,
+                handle=0,
+                delivery_tag=b"1",
+                delivery_id=1,
+                rcv_settle_mode=256,
+            ),
+        )
+
+
+def test_message_split_across_frames_reassembles() -> None:
+    body = bytes(range(256)) * 8
+    frames = list(
+        message_to_transfer_frames(
+            Message(data=[body]),
+            max_frame_size=512,
+            handle=0,
+            delivery_tag=b"1",
+            delivery_id=1,
+        ),
+    )
+
+    assert len(frames) > 1
+    assert [frame.more for frame in frames] == [True] * (len(frames) - 1) + [False]
+    assert all(len(performative_to_bytes(frame)) <= 512 for frame in frames)
+    assert transfer_frames_to_message(frames).data == [body]
+
+
+def test_single_frame_without_payload_decodes_an_empty_message() -> None:
+    message = transfer_frames_to_message([performatives.TransferFrame(handle=0)])
+
+    assert message.data is None
+
+
+def test_list_decoding_matches_the_general_decoders_for_every_item_kind() -> None:
+    items = [
+        b"\x40",  # null
+        b"\x41",  # true
+        b"\x42",  # false
+        b"\x43",  # uint0
+        b"\x44",  # ulong0
+        b"\x50\x07",  # ubyte
+        b"\x52\x08",  # smalluint
+        b"\x53\x09",  # smallulong
+        b"\x56\x01",  # boolean true
+        b"\x56\x00",  # boolean false
+        b"\x70\x00\x00\x01\x02",  # uint
+        b"\xa0\x02ab",  # vbin8
+        b"\xa1\x03h\xc3\xa9",  # str8-utf8
+        b"\xa3\x03sym",  # sym8
+        b"\x71\xff\xff\xff\xff",  # int, through the general decoders
+        b"\xc0\x03\x01\x52\x05",  # nested list
+    ]
+    body = b"".join(items)
+    tail = b"\xde\xad"
+    small = bytes([0xC0, len(body) + 1, len(items)]) + body + tail
+    large = b"\xd0" + struct.pack(">II", len(body) + 4, len(items)) + body + tail
+
+    expected = []
+    for item in items:
+        rest, value = decode._DECODE_MAP[item[0]](memoryview(item)[1:])
+        assert len(rest) == 0
+        expected.append(value)
+
+    for encoded in (small, large):
+        rest, values = decode._DECODE_MAP[encoded[0]](memoryview(encoded)[1:])
+        assert values == expected
+        assert rest.tobytes() == tail
+    assert expected[:4] == [None, True, False, 0]
+    assert expected[10:14] == [258, b"ab", "hé", "sym"]
+
+
+@pytest.mark.parametrize(
+    "descriptor",
+    [
+        pytest.param(b"\x53\x75", id="smallulong"),
+        pytest.param(b"\x80" + struct.pack(">Q", 0x75), id="ulong"),
+        pytest.param(b"\xa3\x10amqp:data:binary", id="symbol"),
+    ],
+)
+def test_message_section_descriptor_forms_decode_alike(descriptor: bytes) -> None:
+    message = _construct_message(b"\x00" + descriptor + b"\xa0\x02ok")
+
+    assert message.data == [b"ok"]
+
+
+@pytest.mark.parametrize(
+    ("encoder", "value", "expected"),
+    [
+        pytest.param(encode._encode_uint, 5, b"\x05", id="uint"),
+        pytest.param(encode._encode_uint, True, b"\x01", id="uint_from_bool"),
+        pytest.param(encode._encode_ulong, 5, b"\x05", id="ulong"),
+        pytest.param(encode._encode_binary, b"ab", b"\x02ab", id="binary"),
+        pytest.param(encode._encode_string, "ab", b"\x02ab", id="string"),
+        pytest.param(encode._encode_symbol, "ab", b"\x02ab", id="symbol"),
+        pytest.param(encode._encode_map, {}, b"\x01\x00", id="map"),
+    ],
+)
+def test_small_values_encode_without_constructor(
+    encoder: Callable[..., None],
+    value: object,
+    expected: bytes,
+) -> None:
+    # Array elements share one constructor, so each element omits its own.
+    output = bytearray()
+
+    encoder(output, value, with_constructor=False)
+
+    assert bytes(output) == expected
+
+
+def test_small_ulong_from_bool_takes_the_checked_path() -> None:
+    output = bytearray()
+
+    encode._encode_ulong(output, True)
+
+    assert bytes(output) == b"\x53\x01"
+
+
+def test_field_that_may_hold_an_array_also_takes_one_value() -> None:
+    single = performatives.OpenFrame(container_id="c", offered_capabilities=["cap"])
+    one = performatives.OpenFrame(container_id="c")
+    one.offered_capabilities = "cap"  # pyrefly: ignore[bad-assignment]
+
+    body = performative_to_bytes(one)
+
+    assert body != performative_to_bytes(single)
+    assert b"\xa3\x03cap" in body

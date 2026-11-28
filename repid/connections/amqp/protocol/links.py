@@ -32,6 +32,7 @@ from repid.connections.amqp._uamqp.performatives import (
     TransferFrame,
 )
 
+from ._locks import BargingLock
 from .states import LinkState, LinkStateMachine
 from .transport import TransportError
 
@@ -295,7 +296,7 @@ class SenderLink(Link):
         self._available = 0
         self._pending_sends = 0
         self._drain = False
-        self._send_lock = asyncio.Lock()
+        self._send_lock = BargingLock()
         self._unsettled: dict[int, asyncio.Future[DeliveryState | None]] = {}
 
         # Flow control wait event
@@ -606,8 +607,11 @@ class ReceiverLink(Link):
         handle: int,
         callback: _ReceiverCallback,
         prefetch: int = 100,
+        credit_batch: int = 1,
     ) -> None:
         super().__init__(session, name, address, handle, role=True)
+        if credit_batch < 1:
+            raise ValueError("credit_batch must be at least 1")
 
         self._callback = callback
 
@@ -615,6 +619,12 @@ class ReceiverLink(Link):
         self._delivery_count = 0
         self._link_credit = prefetch
         self._prefetch = prefetch
+        # Restored credit not yet advertised. A FLOW carries absolute credit, so restored
+        # credit may be advertised `credit_batch` deliveries at a time rather than one FLOW
+        # per settled delivery. Credit held back is credit the sender cannot use, so only
+        # credit beyond what keeps the consumer busy should be batched.
+        self._credit_batch = credit_batch
+        self._unadvertised_credit = 0
         self._closing = False
 
         # Multi-frame transfer handling
@@ -689,6 +699,7 @@ class ReceiverLink(Link):
 
     async def _send_flow(self) -> None:
         """Send FLOW frame to grant credit."""
+        self._unadvertised_credit = 0
         flow_frame = FlowFrame(
             next_incoming_id=self._session._next_incoming_id,
             incoming_window=self._session._incoming_window,
@@ -843,7 +854,12 @@ class ReceiverLink(Link):
 
             if self._link_credit < self._prefetch:
                 self._link_credit += 1
-                if self.is_attached and not self._closing:
+                self._unadvertised_credit += 1
+                if (
+                    self.is_attached
+                    and not self._closing
+                    and self._unadvertised_credit >= self._credit_batch
+                ):
                     await self._send_flow()
 
     async def set_credit(self, credit: int) -> None:

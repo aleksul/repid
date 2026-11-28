@@ -3,6 +3,8 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import ssl
+import sys
+from collections.abc import Coroutine
 from typing import Any, ClassVar, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -11,7 +13,7 @@ import pytest
 from repid import Channel, Concurrency, Repid, Router
 from repid._utils._typing import override
 from repid.connections.abc import MessageAction, ReceivedMessageT, SentMessageT
-from repid.connections.amqp import message_broker
+from repid.connections.amqp import helpers, message_broker
 from repid.connections.amqp._uamqp.message import Header, Properties
 from repid.connections.amqp._uamqp.outcomes import Accepted, Rejected, Released
 from repid.connections.amqp._uamqp.performatives import DispositionFrame
@@ -174,6 +176,7 @@ async def test_amqp_subscriber_create_pause_resume_and_close() -> None:
             prefetch: int = 100,  # noqa: ARG002
             *,
             subscription_key: str,
+            credit_batch: int = 1,  # noqa: ARG002
         ) -> FakeReceiverLink:
             self.subscriptions.append((address, callback, name, subscription_key))
             return receiver_links[0]
@@ -267,6 +270,39 @@ async def test_amqp_received_message_headers_and_ack_nack_reply() -> None:
     assert published == []  # reply is no-op after ack
 
 
+async def test_amqp_received_message_reply_waits_for_a_suspending_publish() -> None:
+    connection = FakeConnection()
+    fake_session = FakeSession(connection=connection, channel=2)
+
+    class FakeReceiverLinkWithSession(FakeReceiverLinkCreditMixin):
+        handle: int = 7
+        session: FakeSession = fake_session
+
+    published: list[str] = []
+
+    async def publish_fn(*, channel: str, **_kwargs: Any) -> None:
+        # The reply's publish suspends, so settlement cannot complete at once.
+        await asyncio.sleep(0)
+        published.append(channel)
+
+    msg = AmqpReceivedMessage(
+        payload=b"data",
+        headers={},
+        link=cast(Any, FakeReceiverLinkWithSession()),
+        delivery_id=1,
+        delivery_tag=b"tag",
+        channel_name="queue",
+        managed_session=cast(ManagedSession, object()),
+        publish_fn=publish_fn,
+    )
+
+    await msg.reply(payload=b"reply", channel="replies")
+
+    assert published == ["replies"]
+    assert msg.action == MessageAction.replied
+    assert isinstance(connection.sent[0][1], DispositionFrame)
+
+
 async def test_amqp_received_message_nack() -> None:
     connection = FakeConnection()
     fake_session = FakeSession(connection=connection, channel=2)
@@ -289,6 +325,78 @@ async def test_amqp_received_message_nack() -> None:
     await msg.nack()
     await msg.nack()
     assert msg._action == MessageAction.nacked
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason="eager tasks need Python 3.12")
+async def test_amqp_received_message_settles_without_scheduling_when_nothing_suspends() -> None:
+    connection = FakeConnection()
+    fake_session = FakeSession(connection=connection, channel=2)
+
+    class FakeReceiverLinkWithSession(FakeReceiverLinkCreditMixin):
+        handle: int = 7
+        session: FakeSession = fake_session
+
+    msg = AmqpReceivedMessage(
+        payload=b"test",
+        headers={},
+        link=cast(Any, FakeReceiverLinkWithSession()),
+        delivery_id=123,
+        delivery_tag=b"tag",
+        channel_name="test",
+        managed_session=cast(ManagedSession, object()),
+        publish_fn=_unused_publisher,
+    )
+    loop = asyncio.get_running_loop()
+    scheduled: list[object] = []
+    original_create_task = loop.create_task
+
+    def track_create_task(coro: Coroutine[Any, Any, None]) -> asyncio.Task[None]:
+        scheduled.append(coro)
+        return original_create_task(coro)
+
+    with patch.object(loop, "create_task", side_effect=track_create_task):
+        await msg.ack()
+
+    assert scheduled == []
+    assert msg.action == MessageAction.acked
+    assert isinstance(connection.sent[0][1], DispositionFrame)
+
+
+async def test_amqp_received_message_returns_at_once_for_a_finished_settlement(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    connection = FakeConnection()
+    fake_session = FakeSession(connection=connection, channel=2)
+
+    class FakeReceiverLinkWithSession(FakeReceiverLinkCreditMixin):
+        handle: int = 7
+        session: FakeSession = fake_session
+
+    def run_to_completion(coro: Coroutine[Any, Any, None]) -> asyncio.Future[None]:
+        # Stands in for an eager task whose settlement never suspended.
+        finished: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+        with contextlib.suppress(StopIteration):
+            coro.send(None)
+            raise AssertionError("settlement suspended")
+        finished.set_result(None)
+        return finished
+
+    monkeypatch.setattr(helpers, "_start_settlement", run_to_completion)
+    msg = AmqpReceivedMessage(
+        payload=b"test",
+        headers={},
+        link=cast(Any, FakeReceiverLinkWithSession()),
+        delivery_id=123,
+        delivery_tag=b"tag",
+        channel_name="test",
+        managed_session=cast(ManagedSession, object()),
+        publish_fn=_unused_publisher,
+    )
+
+    await msg.ack()
+
+    assert msg.action == MessageAction.acked
+    assert isinstance(connection.sent[0][1], DispositionFrame)
 
 
 async def test_amqp_received_message_concurrent_settlement_sends_one_disposition() -> None:
@@ -1337,6 +1445,7 @@ async def test_amqp_subscriber_startup_failure_detaches_earlier_links(
         *,
         prefetch: int,
         subscription_key: str,
+        credit_batch: int,  # noqa: ARG001
     ) -> ReceiverLink:
         assert prefetch == 1
         if address == "b":
@@ -1478,7 +1587,7 @@ async def test_close_ignores_late_deliveries_and_drops_held_ones() -> None:
     ("concurrency", "expected"),
     [
         pytest.param(Concurrency(messages=4), [4, 4], id="concurrency_messages_4_4_4"),
-        pytest.param(Concurrency(), [2**32 - 1, 2**32 - 1], id="unlimited_max_credit"),
+        pytest.param(Concurrency(), [2**31 - 1, 2**31 - 1], id="unlimited_max_credit"),
     ],
 )
 async def test_subscribe_sets_amqp_prefetch(concurrency: Concurrency, expected: list[int]) -> None:
@@ -1514,7 +1623,7 @@ async def test_subscribe_treats_missing_channel_limit_as_unlimited() -> None:
         intake=callback_intake({"a": AsyncMock()}, Concurrency(), {}),
     )
     try:
-        assert managed.receiver_pool.subscribe.await_args.kwargs["prefetch"] == 2**32 - 1
+        assert managed.receiver_pool.subscribe.await_args.kwargs["prefetch"] == 2**31 - 1
     finally:
         await subscriber.close()
 
@@ -1609,3 +1718,32 @@ async def test_amqp_publish_header(params: dict[str, Any] | None, expected: Head
 
     session.sender_pool.send.assert_awaited_once()
     assert session.sender_pool.send.call_args.kwargs["message_header"] == expected
+
+
+@pytest.mark.parametrize(
+    ("concurrency", "prefetch", "expected"),
+    [
+        # Credit up to the message limit keeps the worker busy, so it is never held back.
+        pytest.param(Concurrency(messages=1000), 0, 1, id="limit_without_prefetch"),
+        pytest.param(Concurrency(messages=10), 100, 25, id="limit_with_prefetch"),
+        pytest.param(Concurrency(), 0, (2**31 - 1) // 4, id="unlimited"),
+    ],
+)
+async def test_subscribe_batches_only_spare_credit(
+    concurrency: Concurrency,
+    prefetch: int,
+    expected: int,
+) -> None:
+    server = AmqpServer("amqp://localhost", prefetch=prefetch)
+    server._connection = MagicMock(spec=AmqpConnection, is_connected=True)
+    managed = MagicMock(
+        spec=ManagedSession,
+        receiver_pool=MagicMock(subscribe=AsyncMock(), unsubscribe=AsyncMock()),
+    )
+    server._managed_session = managed
+
+    subscriber = await server.subscribe(intake=callback_intake({"a": AsyncMock()}, concurrency))
+    try:
+        assert managed.receiver_pool.subscribe.await_args.kwargs["credit_batch"] == expected
+    finally:
+        await subscriber.close()

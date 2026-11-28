@@ -541,6 +541,8 @@ class Session:
         callback: _ReceiverCallback,
         name: str | None = None,
         prefetch: int = 100,
+        *,
+        credit_batch: int = 1,
     ) -> ReceiverLink:
         """
         Create a receiver link.
@@ -551,6 +553,7 @@ class Session:
             name: Link name (auto-generated if not provided)
             prefetch: Number of messages to pre-fetch (maps to AMQP link credit).
                 Use this to control concurrency at the protocol level.
+            credit_batch: Settled deliveries whose credit is restored with one FLOW.
 
         Returns:
             A new ReceiverLink
@@ -571,7 +574,15 @@ class Session:
         await self._ensure_incoming_window(self._receiver_prefetch_total)
 
         handle = self._allocate_handle()
-        link = links.ReceiverLink(self, name, address, handle, callback, prefetch=prefetch)
+        link = links.ReceiverLink(
+            self,
+            name,
+            address,
+            handle,
+            callback,
+            prefetch=prefetch,
+            credit_batch=credit_batch,
+        )
         self._links[name] = link
         self._links_by_handle[handle] = link
 

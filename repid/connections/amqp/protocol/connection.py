@@ -25,6 +25,7 @@ from repid.connections.amqp._uamqp.performatives import (
     CloseFrame,
     EmptyFrame,
     OpenFrame,
+    Performative,
     SASLChallenge,
     SASLInit,
     SASLMechanism,
@@ -172,7 +173,8 @@ class AmqpConnection:
         # Events and metrics
         self._events = EventEmitter()
         self._metrics = MetricsCollector()
-        self._events.on_all(self._metrics.handle_event)
+        self._metrics_handler = self._metrics.handle_event
+        self._events.on_all(self._metrics_handler)
 
         # Reconnection strategy
         self._reconnect = ReconnectStrategy(config.reconnect)
@@ -685,10 +687,7 @@ class AmqpConnection:
             extra={"channel": channel, "type": type(performative).__name__},
         )
 
-        await self._emit(
-            ConnectionEvent.FRAME_RECEIVED,
-            {"channel": channel, "type": type(performative).__name__},
-        )
+        await self._emit_frame_event(ConnectionEvent.FRAME_RECEIVED, channel, performative)
 
         # Check waiters
         for predicate, future in self._waiters[:]:
@@ -886,10 +885,7 @@ class AmqpConnection:
 
         await self._transport.send_performative(channel, performative)
 
-        await self._emit(
-            ConnectionEvent.FRAME_SENT,
-            {"channel": channel, "type": type(performative).__name__},
-        )
+        await self._emit_frame_event(ConnectionEvent.FRAME_SENT, channel, performative)
 
         if wait_for_response:
             future: asyncio.Future[Any] = asyncio.get_running_loop().create_future()
@@ -921,6 +917,23 @@ class AmqpConnection:
                 },
             ),
         )
+
+    async def _emit_frame_event(
+        self,
+        event: ConnectionEvent,
+        channel: int,
+        performative: Performative,
+    ) -> None:
+        """Emit a per-frame event, or just count the frame when only the metrics listen."""
+        if self._events.has_handlers_besides(event, self._metrics_handler):
+            await self._emit(event, {"channel": channel, "type": type(performative).__name__})
+        elif not self._events.handles_all(self._metrics_handler):
+            # The metrics handler was unsubscribed: nothing listens to frame events.
+            return
+        elif event is ConnectionEvent.FRAME_SENT:
+            self._metrics.record_frame_sent(time.time())
+        else:
+            self._metrics.record_frame_received(time.time())
 
     async def _emit(
         self,

@@ -20,14 +20,26 @@ from repid.connections.amqp.subscriber import AmqpSubscriber
 
 logger = logging.getLogger("repid.connections.amqp")
 
-# Link credit is a uint; without a message limit, grant the most it can express.
-_MAX_LINK_CREDIT = 2**32 - 1
+# Without a message limit, grant the most credit a peer can add to its delivery-count:
+# RFC 1982 serial arithmetic (used by AMQP 1.0 sequence numbers) only defines additions
+# below 2**31, and RabbitMQ closes the session when a flow exceeds it.
+_MAX_LINK_CREDIT = 2**31 - 1
 
 
 def _link_credit(limit: int | None, prefetch: int) -> int:
     if limit is None:
         return _MAX_LINK_CREDIT
     return min(limit + prefetch, _MAX_LINK_CREDIT)
+
+
+def _credit_batch(limit: int | None, prefetch: int) -> int:
+    """How many settled deliveries' credit to restore with one FLOW.
+
+    Batching saves a FLOW per delivery, but credit held back cannot carry deliveries.
+    Only credit beyond the message limit may wait, so the worker is never starved.
+    """
+    spare = _MAX_LINK_CREDIT if limit is None else prefetch
+    return max(1, spare // 4)
 
 
 if TYPE_CHECKING:
@@ -368,6 +380,10 @@ class AmqpServer:
             intake=intake,
             prefetch_by_queue={
                 channel: _link_credit(channel_intake.limits.messages, self._prefetch)
+                for channel, channel_intake in channels.items()
+            },
+            credit_batch_by_queue={
+                channel: _credit_batch(channel_intake.limits.messages, self._prefetch)
                 for channel, channel_intake in channels.items()
             },
             managed_session=self._managed_session,

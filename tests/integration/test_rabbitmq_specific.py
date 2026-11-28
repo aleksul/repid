@@ -6,10 +6,11 @@ from uuid import UUID
 
 import pytest
 
-from repid import Repid
+from repid import Concurrency, Repid
 from repid.connections.abc import ReceivedMessageT
 from repid.connections.amqp import AmqpServer
 from repid.connections.amqp._uamqp.message import Properties
+from repid.data import MessageData
 from tests.intake import callback_intake
 
 if TYPE_CHECKING:
@@ -121,3 +122,22 @@ async def test_message_id_is_preserved_when_set_by_user(rabbitmq_connection: Amq
         await subscriber.close()
 
     assert received_message_id == custom_id
+
+
+async def test_unlimited_subscriber_receives_messages(rabbitmq_connection: AmqpServer) -> None:
+    # Without a message limit the subscriber grants the most credit RabbitMQ accepts;
+    # granting more makes the broker end the session, so nothing would arrive.
+    received = asyncio.Event()
+
+    async with rabbitmq_connection.connection() as conn:
+
+        async def on_message(msg: ReceivedMessageT) -> None:
+            await msg.ack()
+            received.set()
+
+        subscriber = await conn.subscribe(
+            intake=callback_intake({"default": on_message}, Concurrency()),
+        )
+        await conn.publish(channel="default", message=MessageData(payload=b"unlimited"))
+        await asyncio.wait_for(received.wait(), timeout=10.0)
+        await subscriber.close()

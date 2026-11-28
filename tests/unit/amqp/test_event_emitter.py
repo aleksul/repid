@@ -154,3 +154,34 @@ def test_event_emitter_off_ignores_unregistered_handlers() -> None:
     emitter.emit_sync(EventData(ConnectionEvent.CONNECTED))
 
     assert len(called) == 2
+
+
+async def test_event_emitter_has_handlers_besides() -> None:
+    emitter = EventEmitter()
+
+    def first(_event_data: EventData) -> None:
+        return None
+
+    def second(_event_data: EventData) -> None:
+        return None
+
+    assert not emitter.has_handlers_besides(ConnectionEvent.FRAME_SENT, first)
+
+    emitter.on_all(first)
+    assert not emitter.has_handlers_besides(ConnectionEvent.FRAME_SENT, first)
+    assert emitter.has_handlers_besides(ConnectionEvent.FRAME_SENT, second)
+
+    emitter.on(ConnectionEvent.FRAME_SENT, first)
+    assert emitter.has_handlers_besides(ConnectionEvent.FRAME_SENT, first)
+    assert not emitter.has_handlers_besides(ConnectionEvent.FRAME_RECEIVED, first)
+
+
+def test_event_emitter_handles_all() -> None:
+    emitter = EventEmitter()
+
+    def handler(_event_data: EventData) -> None:
+        return None
+
+    assert not emitter.handles_all(handler)
+    emitter.on_all(handler)
+    assert emitter.handles_all(handler)

@@ -6,10 +6,13 @@ from collections.abc import Callable
 from dataclasses import MISSING, Field, fields
 from functools import cache
 from types import UnionType
-from typing import Any, Literal, TypeVar, Union, get_args, get_origin, get_type_hints
+from typing import TYPE_CHECKING, Any, Literal, TypeVar, Union, get_args, get_origin, get_type_hints
 
 from . import endpoints, outcomes, performatives
 from .message import Header, Message, Properties
+
+if TYPE_CHECKING:
+    from _typeshed import DataclassInstance
 
 FRAME_HEADER_SIZE = 8
 MIN_DOFF = 2
@@ -329,10 +332,10 @@ _DECODE_MAP: dict[int, Callable[..., Any]] = {
     0x000000F0: _decode_array_large,
 }
 
-ListToDataclassT = TypeVar("ListToDataclassT")
+ListToDataclassT = TypeVar("ListToDataclassT", bound="DataclassInstance")
 
 
-DESCRIBED_TYPES_MAP: dict[int, type[Any]] = {
+DESCRIBED_TYPES_MAP: dict[int, type[DataclassInstance]] = {
     performatives.Error.CODE: performatives.Error,
     endpoints.Source.CODE: endpoints.Source,
     endpoints.Target.CODE: endpoints.Target,
@@ -393,7 +396,7 @@ def _is_list_annotation(annotation: object) -> bool:
 
 
 @cache
-def _composite_fields(cls: type[Any]) -> tuple[tuple[Field[Any], bool], ...]:
+def _composite_fields(cls: type[DataclassInstance]) -> tuple[tuple[Field[Any], bool], ...]:
     """Return the wire fields of a composite, each with whether it is marked multiple."""
     hints = get_type_hints(cls)
     return tuple(
@@ -405,18 +408,28 @@ def _has_default(f: Field[Any]) -> bool:
     return f.default is not MISSING or f.default_factory is not MISSING
 
 
+@cache
+def _composite_layout(cls: type[DataclassInstance]) -> tuple[tuple[str, bool, bool], ...]:
+    """Return the name of each wire field, whether it is multiple and whether it has a default."""
+    return tuple((f.name, multiple, _has_default(f)) for f, multiple in _composite_fields(cls))
+
+
 def _list_to_dataclass(cls: type[ListToDataclassT], fields_list: list[Any]) -> ListToDataclassT:
     kwargs: dict[str, Any] = {}
-    for (f, multiple), value in zip(_composite_fields(cls), fields_list, strict=False):
+    for (name, multiple, has_default), value in zip(
+        _composite_layout(cls),
+        fields_list,
+        strict=False,
+    ):
         if value is None:
             # Part 1 §1.4: a null field is absent, so the field's default applies.
-            if not _has_default(f):
-                kwargs[f.name] = None
+            if not has_default:
+                kwargs[name] = None
             continue
         if multiple and not isinstance(value, list):
             # Part 1 §1.4: a field marked multiple may carry a single value instead of an array.
             value = [value]  # noqa: PLW2901
-        kwargs[f.name] = value
+        kwargs[name] = value
     return cls(**kwargs)
 
 
@@ -436,7 +449,12 @@ def bytes_to_performative(data: bytes) -> performatives.Performative:
     body_start = doff * 4
     if size < body_start:
         raise ValueError(f"Frame size {size} smaller than data offset {body_start}")
-    body_buffer = buffer[body_start:size]
+    return frame_body_to_performative(buffer[body_start:size])
+
+
+def frame_body_to_performative(body: bytes | memoryview) -> performatives.Performative:
+    """Decode the body of a frame, the bytes after its header and extended header."""
+    body_buffer = memoryview(body)
 
     if len(body_buffer) == 0:
         return performatives.EmptyFrame()
@@ -446,19 +464,20 @@ def bytes_to_performative(data: bytes) -> performatives.Performative:
     if body_buffer[0] != 0x00:
         raise ValueError("Invalid frame body")
 
-    body_buffer = body_buffer[1:]
-
-    # Descriptor
-    # We need to decode the descriptor. It's usually a ulong.
-    # _decode_by_constructor uses the first byte to dispatch.
-    constructor = body_buffer[0]
-    decoder = _DECODE_MAP[constructor]
-    if decoder is None:
-        raise ValueError(f"Unknown constructor: {constructor}")
-    body_buffer, descriptor = decoder(body_buffer[1:])
+    # Descriptor: almost always a smallulong performative code, read in place.
+    if body_buffer[1] == 0x53:  # noqa: PLR2004
+        descriptor = body_buffer[2]
+        body_buffer = body_buffer[3:]
+    else:
+        constructor = body_buffer[1]
+        decoder = _DECODE_MAP[constructor]
+        if decoder is None:
+            raise ValueError(f"Unknown constructor: {constructor}")
+        body_buffer, descriptor = decoder(body_buffer[2:])
+        descriptor = _descriptor_code(descriptor)
 
     # Find class
-    cls = performatives.PERFORMATIVES_MAP.get(_descriptor_code(descriptor))
+    cls = performatives.PERFORMATIVES_MAP.get(descriptor)
     if not cls:
         raise ValueError(f"Unknown performative: {descriptor}")
 
@@ -491,14 +510,17 @@ def _construct_message(payload: bytes) -> Message:  # noqa: C901, PLR0912
         if buffer[0] != 0x00:
             raise ValueError("Invalid message section")
 
-        buffer = buffer[1:]
-
-        # Descriptor
-        constructor = buffer[0]
-        decoder = _DECODE_MAP[constructor]
-        if decoder is None:
-            raise ValueError(f"Unknown constructor: {constructor}")
-        buffer, descriptor = decoder(buffer[1:])
+        # Descriptor: almost always a smallulong section code, read in place.
+        if buffer[1] == 0x53:  # noqa: PLR2004
+            descriptor = buffer[2]
+            buffer = buffer[3:]
+        else:
+            constructor = buffer[1]
+            decoder = _DECODE_MAP[constructor]
+            if decoder is None:
+                raise ValueError(f"Unknown constructor: {constructor}")
+            buffer, descriptor = decoder(buffer[2:])
+            descriptor = _descriptor_code(descriptor)
 
         # Value
         constructor = buffer[0]
@@ -506,7 +528,6 @@ def _construct_message(payload: bytes) -> Message:  # noqa: C901, PLR0912
         if decoder is None:
             raise ValueError(f"Unknown constructor: {constructor}")
         buffer, value = decoder(buffer[1:])
-        descriptor = _descriptor_code(descriptor)
 
         # Map descriptor to section
         if descriptor == 0x00000070:  # Header  # noqa: PLR2004
@@ -536,11 +557,10 @@ def _construct_message(payload: bytes) -> Message:  # noqa: C901, PLR0912
 
 
 def transfer_frames_to_message(frames: list[performatives.TransferFrame]) -> Message:
-    payload = bytearray()
-    for frame in frames:
-        if frame.payload:
-            payload.extend(frame.payload)
-    return _construct_message(bytes(payload))
+    if len(frames) == 1:
+        # Most messages fit one frame: decode its payload without copying it.
+        return _construct_message(frames[0].payload or b"")
+    return _construct_message(b"".join(frame.payload for frame in frames if frame.payload))
 
 
 def decode_frame(data: bytes) -> tuple[int, performatives.Performative]:

@@ -132,6 +132,16 @@ class EventEmitter:
         self._handlers[event].append(handler)
         return lambda: self._handlers[event].remove(handler)
 
+    def has_handlers_besides(self, event: ConnectionEvent, handler: EventCallback) -> bool:
+        """Whether any handler other than the given one receives this event."""
+        if self._handlers[event]:
+            return True
+        return any(other != handler for other in self._global_handlers)
+
+    def handles_all(self, handler: EventCallback) -> bool:
+        """Whether the handler is subscribed to all events."""
+        return handler in self._global_handlers
+
     def on_all(self, handler: EventCallback) -> Callable[[], None]:
         """
         Subscribe to all events.
@@ -320,13 +330,15 @@ class MetricsCollector:
                     self._metrics.reconnections += 1
                     self._metrics.connected_at = event_data.timestamp
                 case ConnectionEvent.FRAME_SENT:
-                    self._metrics.frames_sent += 1
-                    self._metrics.bytes_sent += event_data.details.get("bytes", 0)
-                    self._metrics.last_frame_sent_at = event_data.timestamp
+                    self.record_frame_sent(
+                        event_data.timestamp,
+                        event_data.details.get("bytes", 0),
+                    )
                 case ConnectionEvent.FRAME_RECEIVED:
-                    self._metrics.frames_received += 1
-                    self._metrics.bytes_received += event_data.details.get("bytes", 0)
-                    self._metrics.last_frame_received_at = event_data.timestamp
+                    self.record_frame_received(
+                        event_data.timestamp,
+                        event_data.details.get("bytes", 0),
+                    )
                 case (
                     ConnectionEvent.ERROR
                     | ConnectionEvent.TRANSPORT_ERROR
@@ -340,6 +352,18 @@ class MetricsCollector:
                         self._metrics.connection_state = state
                 case ConnectionEvent.DISCONNECTED:
                     self._metrics.connected_at = None
+
+    def record_frame_sent(self, timestamp: float, size: int = 0) -> None:
+        """Count a sent frame, as a FRAME_SENT event would."""
+        self._metrics.frames_sent += 1
+        self._metrics.bytes_sent += size
+        self._metrics.last_frame_sent_at = timestamp
+
+    def record_frame_received(self, timestamp: float, size: int = 0) -> None:
+        """Count a received frame, as a FRAME_RECEIVED event would."""
+        self._metrics.frames_received += 1
+        self._metrics.bytes_received += size
+        self._metrics.last_frame_received_at = timestamp
 
     def reset(self) -> None:
         """Reset all metrics."""

@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable
+import sys
+from collections.abc import Awaitable, Coroutine
 from typing import TYPE_CHECKING, Any, Protocol
 
 from repid.connections.abc import MessageAction
@@ -22,6 +23,18 @@ class _ReplyPublisher(Protocol):
         message: MessageData,
         server_specific_parameters: dict[str, object],
     ) -> Awaitable[None]: ...
+
+
+if sys.version_info >= (3, 12):  # pragma: no cover
+
+    def _start_settlement(coro: Coroutine[Any, Any, None]) -> asyncio.Task[None]:
+        # Run eagerly: a settlement that never suspends completes without a loop cycle.
+        return asyncio.eager_task_factory(asyncio.get_running_loop(), coro)
+
+else:  # pragma: no cover
+
+    def _start_settlement(coro: Coroutine[Any, Any, None]) -> asyncio.Task[None]:
+        return asyncio.create_task(coro)
 
 
 ACCEPTED_STATE = Accepted()
@@ -134,7 +147,10 @@ class AmqpReceivedMessage:
         # and credit update even if the actor is canceled during the operation.
         self._action = action
 
-        settlement = asyncio.create_task(self._perform_settlement(state, publish))
+        settlement = _start_settlement(self._perform_settlement(state, publish))
+        if settlement.done():
+            settlement.result()
+            return
         try:
             # Unlike shield, wait does not report a later RPC failure to the
             # event loop if the caller is canceled while settlement continues.

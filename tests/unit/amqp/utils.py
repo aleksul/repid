@@ -235,6 +235,8 @@ class FakeSessionForPools:
         _callback: Callable[[bytes, dict[str, Any] | None, int, bytes, ReceiverLink], Any],
         _name: str,
         prefetch: int = 100,  # noqa: ARG002
+        *,
+        credit_batch: int = 1,  # noqa: ARG002
     ) -> FakeReceiverLink:
         return self.receiver_links.pop(0)
 

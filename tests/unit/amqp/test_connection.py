@@ -2043,3 +2043,50 @@ async def test_connection_idle_timeout_on_stopping_connection_sends_nothing() ->
 
     send.assert_not_awaited()
     assert connection.state == ConnectionState.ERROR
+
+
+@pytest.mark.parametrize("subscribe", ["none", "global", "specific"])
+async def test_connection_frame_events_reach_handlers_and_metrics(subscribe: str) -> None:
+    connection = AmqpConnection(ConnectionConfig(host="example.com"))
+    seen: list[ConnectionEvent] = []
+
+    def record(event_data: EventData) -> None:
+        seen.append(event_data.event)
+
+    if subscribe == "global":
+        connection.events.on_all(record)
+    elif subscribe == "specific":
+        connection.events.on(ConnectionEvent.FRAME_SENT, record)
+        connection.events.on(ConnectionEvent.FRAME_RECEIVED, record)
+
+    with patch.object(connection, "_transport", FakeTransport(protocol_headers=[], frames=[])):
+        _set_connection_open(connection)
+        await connection.send_performative(0, OpenFrame(container_id="local"))
+        await connection._handle_performative(0, OpenFrame(container_id="remote"))
+
+    # Metrics count every frame whether or not anything else listens to frame events.
+    metrics = connection.metrics.metrics
+    assert metrics.frames_sent == 1
+    assert metrics.frames_received == 1
+    assert metrics.last_frame_sent_at is not None
+    assert metrics.last_frame_received_at is not None
+    frame_events = [
+        e for e in seen if e in {ConnectionEvent.FRAME_SENT, ConnectionEvent.FRAME_RECEIVED}
+    ]
+    expected: list[ConnectionEvent] = (
+        [] if subscribe == "none" else [ConnectionEvent.FRAME_SENT, ConnectionEvent.FRAME_RECEIVED]
+    )
+    assert frame_events == expected
+
+
+async def test_connection_frames_are_not_counted_once_metrics_are_unsubscribed() -> None:
+    connection = AmqpConnection(ConnectionConfig(host="example.com"))
+    connection.events.off_all(connection.metrics.handle_event)
+
+    with patch.object(connection, "_transport", FakeTransport(protocol_headers=[], frames=[])):
+        _set_connection_open(connection)
+        await connection.send_performative(0, OpenFrame(container_id="local"))
+        await connection._handle_performative(0, OpenFrame(container_id="remote"))
+
+    assert connection.metrics.metrics.frames_sent == 0
+    assert connection.metrics.metrics.frames_received == 0

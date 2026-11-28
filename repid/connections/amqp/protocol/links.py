@@ -33,6 +33,7 @@ from repid.connections.amqp._uamqp.performatives import (
 )
 
 from .states import LinkState, LinkStateMachine
+from .transport import TransportError
 
 if TYPE_CHECKING:
     from .session import Session
@@ -377,7 +378,11 @@ class SenderLink(Link):
         finally:
             self._pending_sends -= 1
             if self._drain and self._pending_sends == 0 and self.is_usable:
-                await self._complete_drain()
+                try:
+                    await self._complete_drain()
+                except (TransportError, OSError):
+                    # The send's own outcome stands: failing here must not trigger a resend.
+                    logger.warning("sender_link.drain.reply_failed", exc_info=True)
 
     async def _send(
         self,

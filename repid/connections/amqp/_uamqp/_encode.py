@@ -706,7 +706,10 @@ def _encode_typed_array(
     count = len(value)
     if count == 0:
         # An array always carries one element constructor (Part 1 §1.6.22), even when empty.
-        encoded_values.extend(_EMPTY_ARRAY_CONSTRUCTORS[amqp_type])
+        constructor = _EMPTY_ARRAY_CONSTRUCTORS.get(amqp_type)
+        if constructor is None:
+            raise ValueError(f"Cannot encode an empty array of {amqp_type.name} values.")
+        encoded_values.extend(constructor)
     if count <= MIN_MAX_LIST_SIZE and len(encoded_values) < MIN_MAX_LIST_SIZE:
         output.extend(_construct(ConstructorBytes.array_small, with_constructor))
         output.extend(struct.pack(">B", len(encoded_values) + 1))

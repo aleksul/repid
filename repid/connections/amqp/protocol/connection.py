@@ -43,6 +43,7 @@ from .transport import (
     AmqpTransport,
     ConnectionClosedError,
     FrameError,
+    IdleTimeoutError,
     TransportConfig,
 )
 
@@ -89,6 +90,9 @@ class ConnectionConfig:
     # Connection settings
     connect_timeout: float = 10.0
     tcp_keepalive: bool = True
+    # Seconds without any incoming data before the broker is considered dead. Half of it is
+    # advertised as idle-time-out, so the broker heartbeats twice per window. None disables it.
+    idle_timeout: float | None = 60.0
 
     # Frame settings
     max_frame_size: int = MAX_FRAME_SIZE_BYTES
@@ -104,6 +108,9 @@ class ConnectionConfig:
     def __post_init__(self) -> None:
         if self.session_window <= 0:
             msg = "session_window must be greater than 0"
+            raise ValueError(msg)
+        if self.idle_timeout is not None and self.idle_timeout <= 0:
+            msg = "idle_timeout must be greater than 0"
             raise ValueError(msg)
 
 
@@ -155,6 +162,7 @@ class AmqpConnection:
                 ssl_context=config.ssl_context,
                 connect_timeout=config.connect_timeout,
                 tcp_keepalive=config.tcp_keepalive,
+                idle_timeout=config.idle_timeout,
             ),
         )
 
@@ -413,13 +421,14 @@ class AmqpConnection:
         chosen_mech: str
         initial_response: bytes | None = None
 
-        if "EXTERNAL" in mech_names and self._config.ssl_context:
-            chosen_mech = "EXTERNAL"
-            initial_response = b""
-        elif "PLAIN" in mech_names and self._config.username and self._config.password:
+        # Configured credentials win: TLS alone does not mean a client certificate was offered.
+        if "PLAIN" in mech_names and self._config.username and self._config.password:
             chosen_mech = "PLAIN"
             # SASL PLAIN: authorization-id \0 authentication-id \0 password
             initial_response = f"\0{self._config.username}\0{self._config.password}".encode()
+        elif "EXTERNAL" in mech_names and self._config.ssl_context:
+            chosen_mech = "EXTERNAL"
+            initial_response = b""
         elif "ANONYMOUS" in mech_names:
             chosen_mech = "ANONYMOUS"
             initial_response = None
@@ -475,6 +484,10 @@ class AmqpConnection:
             hostname=self._config.host,
             max_frame_size=self._config.max_frame_size,
             channel_max=self._config.channel_max,
+            # Part 2 §2.4.5: advertise half the real threshold, so one late heartbeat is not fatal.
+            idle_timeout=None
+            if self._config.idle_timeout is None
+            else round(self._config.idle_timeout * 500),
         )
         await self._transport.send_performative(0, open_frame)
         await self._state_machine.transition("send_open")
@@ -488,6 +501,11 @@ class AmqpConnection:
 
         # Store remote parameters
         if response_frame.max_frame_size is not None:
+            if response_frame.max_frame_size < MIN_MAX_FRAME_SIZE:
+                raise ProtocolError(
+                    f"Peer max-frame-size {response_frame.max_frame_size} is below the "
+                    f"spec minimum of {MIN_MAX_FRAME_SIZE}",
+                )
             self._remote_max_frame_size = response_frame.max_frame_size
         if response_frame.channel_max is not None:
             self._remote_channel_max = response_frame.channel_max
@@ -567,13 +585,16 @@ class AmqpConnection:
     # Read Loop
     # -------------------------------------------------------------------------
 
-    async def _read_loop(self) -> None:
+    async def _read_loop(self) -> None:  # noqa: C901
         """Background task to read and dispatch frames."""
         try:
             while not self._stop_event.is_set() and self._state_machine.is_usable():
                 try:
                     channel, performative = await self._transport.read_frame()
                     await self._handle_performative(channel, performative)
+                except IdleTimeoutError:
+                    await self._handle_idle_timeout()
+                    break
                 except ConnectionClosedError:
                     logger.info("connection.closed_by_server")
                     if not self._stop_event.is_set():
@@ -692,6 +713,29 @@ class AmqpConnection:
             await self._sessions[channel].handle_performative(performative)
         else:
             logger.warning("session.not_found", extra={"channel": channel})
+
+    async def _handle_idle_timeout(self) -> None:
+        """Close a connection whose peer went silent for longer than our idle-time-out."""
+        logger.warning(
+            "connection.idle_timeout",
+            extra={"idle_timeout": self._config.idle_timeout},
+        )
+        if self._state_machine.is_usable():
+            with contextlib.suppress(OSError, asyncio.TimeoutError, ValueError):
+                await self._transport.send_performative(
+                    0,
+                    CloseFrame(
+                        error=AmqpFrameError(
+                            condition="amqp:resource-limit-exceeded",
+                            description="local-idle-timeout expired",
+                        ),
+                    ),
+                )
+        # The socket is still open, unlike when the peer closes it, so release it ourselves.
+        await self._transport.close()
+        if not self._stop_event.is_set():
+            with contextlib.suppress(ValueError):
+                await self._state_machine.transition("fatal_error")
 
     async def _handle_frame_error(self, exc: FrameError) -> None:
         """Handle a framing error by sending CLOSE and transitioning to error state."""

@@ -81,6 +81,8 @@ class Session:
         self._links_by_remote_handle: dict[int, SenderLink | ReceiverLink] = {}  # by remote handle
         # Local handles whose DETACH we sent, keyed by the partner's handle, until it answers.
         self._detaching_handles: dict[int, int] = {}
+        # Local handles of links detached before the partner's ATTACH arrived, keyed by link name.
+        self._detaching_unattached: dict[str, int] = {}
         self._remote_handle_max = UINT32_MAX
         self._receiver_prefetch_total = 0
 
@@ -377,6 +379,9 @@ class Session:
             link._remote_handle = remote_handle
             self._links_by_remote_handle[remote_handle] = link
             await link._handle_attach(attach)
+        elif name in self._detaching_unattached:
+            # Our DETACH crossed the partner's ATTACH; its DETACH reply frees the handle.
+            self._detaching_handles[remote_handle] = self._detaching_unattached.pop(name)
         else:
             logger.warning(
                 "session.attach.unknown_link",
@@ -482,7 +487,11 @@ class Session:
         Raises:
             SessionError: If every handle up to the partner's handle-max is in use
         """
-        in_use = self._links_by_handle.keys() | set(self._detaching_handles.values())
+        in_use = (
+            self._links_by_handle.keys()
+            | set(self._detaching_handles.values())
+            | set(self._detaching_unattached.values())
+        )
         handle = next(h for h in range(len(in_use) + 1) if h not in in_use)
         if handle > self._remote_handle_max:
             raise SessionError(
@@ -610,6 +619,9 @@ class Session:
             del self._links_by_handle[link._handle]
         if link._remote_handle is not None and link._remote_handle in self._links_by_remote_handle:
             del self._links_by_remote_handle[link._remote_handle]
-        if link._remote_handle is not None and link.state is LinkState.DETACH_SENT:
+        if link.state is LinkState.DETACH_SENT:
             # The partner has not answered our DETACH yet, so the handle is still in use.
-            self._detaching_handles[link._remote_handle] = link._handle
+            if link._remote_handle is None:
+                self._detaching_unattached[link.name] = link._handle
+            else:
+                self._detaching_handles[link._remote_handle] = link._handle

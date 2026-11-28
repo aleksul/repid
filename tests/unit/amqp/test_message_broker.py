@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import ssl
 from typing import Any, ClassVar, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -11,7 +12,7 @@ from repid import Channel, Concurrency, Repid, Router
 from repid._utils._typing import override
 from repid.connections.abc import MessageAction, ReceivedMessageT, SentMessageT
 from repid.connections.amqp import message_broker
-from repid.connections.amqp._uamqp.message import Properties
+from repid.connections.amqp._uamqp.message import Header, Properties
 from repid.connections.amqp._uamqp.outcomes import Accepted, Rejected, Released
 from repid.connections.amqp._uamqp.performatives import DispositionFrame
 from repid.connections.amqp.helpers import AmqpReceivedMessage
@@ -23,6 +24,7 @@ from repid.connections.amqp.protocol.connection import (
 )
 from repid.connections.amqp.protocol.links import _ReceiverCallback
 from repid.connections.amqp.protocol.managed import ReceiverPool, SenderPool
+from repid.connections.amqp.protocol.session import DEFAULT_SESSION_WINDOW
 from repid.connections.amqp.subscriber import AmqpSubscriber
 from repid.data import MessageData
 from tests.intake import callback_intake
@@ -725,7 +727,7 @@ async def test_message_broker_connection_context() -> None:
         assert broker.is_connected is False
 
 
-async def test_message_broker_passes_session_window_to_connection() -> None:
+async def _connect_and_capture_config(broker: AmqpServer) -> ConnectionConfig:
     configs: list[ConnectionConfig] = []
 
     class DummyConnection:
@@ -747,21 +749,73 @@ async def test_message_broker_passes_session_window_to_connection() -> None:
             pass
 
     with (
-        patch.object(
-            message_broker,
-            "AmqpConnection",
-            DummyConnection,
-        ),
-        patch.object(
-            message_broker,
-            "ManagedSession",
-            DummyManagedSession,
-        ),
+        patch.object(message_broker, "AmqpConnection", DummyConnection),
+        patch.object(message_broker, "ManagedSession", DummyManagedSession),
     ):
-        broker = AmqpServer("amqp://localhost:5672", session_window=12345)
         await broker.connect()
 
-        assert configs[0].session_window == 12345
+    assert len(configs) == 1
+    return configs[0]
+
+
+async def test_message_broker_passes_connection_settings_to_connection() -> None:
+    context = ssl.create_default_context()
+    broker = AmqpServer(
+        "amqp://localhost:5672",
+        session_window=12345,
+        ssl_context=context,
+        idle_timeout=7.5,
+    )
+
+    config = await _connect_and_capture_config(broker)
+
+    assert (config.session_window, config.ssl_context, config.idle_timeout) == (
+        12345,
+        context,
+        7.5,
+    )
+
+
+async def test_message_broker_connection_defaults() -> None:
+    config = await _connect_and_capture_config(AmqpServer("amqp://localhost"))
+
+    assert (config.port, config.ssl_context, config.idle_timeout, config.session_window) == (
+        5672,
+        None,
+        60.0,
+        DEFAULT_SESSION_WINDOW,
+    )
+
+
+async def test_message_broker_amqps_dsn_uses_tls_with_default_trust() -> None:
+    broker = AmqpServer("amqps://localhost")
+
+    config = await _connect_and_capture_config(broker)
+
+    assert broker.protocol == "amqps"
+    assert config.port == 5671
+    assert isinstance(config.ssl_context, ssl.SSLContext)
+    assert config.ssl_context.verify_mode == ssl.CERT_REQUIRED
+
+
+@pytest.mark.parametrize(
+    ("dsn", "port"),
+    [
+        pytest.param("amqp://localhost", 5671, id="default_tls_port"),
+        pytest.param("amqp://localhost:6000", 6000, id="explicit_port"),
+    ],
+)
+def test_message_broker_explicit_ssl_context_turns_on_tls(dsn: str, port: int) -> None:
+    context = ssl.create_default_context()
+
+    broker = AmqpServer(dsn, ssl_context=context)
+
+    assert (broker.protocol, broker._conn_port, broker._ssl_context) == ("amqp", port, context)
+
+
+def test_message_broker_rejects_invalid_idle_timeout() -> None:
+    with pytest.raises(ValueError, match="idle_timeout must be greater than 0"):
+        AmqpServer("amqp://localhost", idle_timeout=0)
 
 
 def test_message_broker_rejects_invalid_session_window() -> None:
@@ -1528,3 +1582,30 @@ async def test_held_deliveries_from_a_detached_link_are_dropped() -> None:
         assert not subscriber._queues[0]
     finally:
         await subscriber.close()
+
+
+@pytest.mark.parametrize(
+    ("params", "expected"),
+    [
+        pytest.param(None, Header(durable=True), id="durable_by_default"),
+        pytest.param(
+            {"header": Header(durable=False, priority=9)},
+            Header(durable=False, priority=9),
+            id="caller_header_kept",
+        ),
+    ],
+)
+async def test_amqp_publish_header(params: dict[str, Any] | None, expected: Header) -> None:
+    server = AmqpServer("amqp://localhost:5672")
+    session = MagicMock()
+    session.sender_pool.send = AsyncMock()
+    server._managed_session = session
+
+    await server.publish(
+        channel="q",
+        message=MessageData(payload=b"x", headers=None, content_type=None),
+        server_specific_parameters=params,
+    )
+
+    session.sender_pool.send.assert_awaited_once()
+    assert session.sender_pool.send.call_args.kwargs["message_header"] == expected

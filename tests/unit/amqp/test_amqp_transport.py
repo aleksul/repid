@@ -24,6 +24,7 @@ from repid.connections.amqp.protocol.transport import (
     ConnectionClosedError,
     ConnectionTimeoutError,
     FrameError,
+    IdleTimeoutError,
     TransportConfig,
     TransportError,
 )
@@ -506,3 +507,46 @@ def test_amqp_transport_keepalive_other_platform_only_enables_keepalive() -> Non
         transport._configure_keepalive()
 
     mock_socket.setsockopt.assert_called_once_with(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+
+
+async def test_amqp_transport_idle_timeout_when_no_frame_arrives() -> None:
+    transport = AmqpTransport(TransportConfig(host="h", port=5672, idle_timeout=0.01))
+    silence = asyncio.Event()
+
+    async def wait_forever(_n: int) -> bytes:
+        await silence.wait()
+        raise AssertionError("unreachable")
+
+    reader = MagicMock()
+    reader.readexactly.side_effect = wait_forever
+    transport._reader = reader
+
+    with pytest.raises(IdleTimeoutError, match=r"No data received for 0\.01s"):
+        await transport.read_frame()
+
+
+async def test_amqp_transport_large_frame_trickling_in_is_not_idle() -> None:
+    body = performative_to_bytes(
+        OpenFrame(container_id="c", properties={"pad": "x" * 200_000}),
+    )[8:]
+    frame = struct.pack(">IBBH", 8 + len(body), 2, 0, 0) + body
+    transport = AmqpTransport(TransportConfig(host="h", port=5672, idle_timeout=0.05))
+    transport.set_frame_size_limits(inbound=len(frame), outbound=len(frame))
+    source = FakeStreamReader(bytearray(frame))
+    chunk_sizes: list[int] = []
+
+    async def slow_but_steady(n: int) -> bytes:
+        # Each chunk arrives inside the idle timeout, but the whole frame takes longer.
+        await asyncio.sleep(0.02)
+        chunk_sizes.append(n)
+        return await source.readexactly(n)
+
+    reader = MagicMock()
+    reader.readexactly.side_effect = slow_but_steady
+    transport._reader = reader
+
+    channel, performative = await transport.read_frame()
+
+    assert channel == 0
+    assert isinstance(performative, OpenFrame)
+    assert len(chunk_sizes) >= 4  # header plus a body split into 64 KiB pieces

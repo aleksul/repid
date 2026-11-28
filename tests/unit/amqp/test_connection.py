@@ -38,6 +38,7 @@ from repid.connections.amqp.protocol.transport import (
     SASL_HEADER,
     ConnectionClosedError,
     FrameError,
+    IdleTimeoutError,
 )
 
 from .utils import FakeConnection, FakeSession, FakeTransport, _set_connection_open
@@ -1913,3 +1914,132 @@ async def test_connection_remove_session_keeps_other_sessions() -> None:
     conn._remove_session(2)
 
     assert conn._sessions == {1: kept}
+
+
+def test_connection_config_rejects_invalid_idle_timeout() -> None:
+    with pytest.raises(ValueError, match="idle_timeout must be greater than 0"):
+        ConnectionConfig(host="localhost", idle_timeout=0)
+
+
+@pytest.mark.parametrize(
+    ("idle_timeout", "advertised"),
+    [
+        pytest.param(2.5, 1250, id="half_the_threshold_in_ms"),
+        pytest.param(None, None, id="disabled"),
+    ],
+)
+async def test_connection_open_advertises_idle_timeout(
+    idle_timeout: float | None,
+    advertised: int | None,
+) -> None:
+    connection = AmqpConnection(ConnectionConfig(host="h", idle_timeout=idle_timeout))
+    transport = FakeTransport(
+        protocol_headers=[AMQP_HEADER],
+        frames=[(0, OpenFrame(container_id="remote"))],
+    )
+
+    with patch.object(connection, "_transport", transport):
+        await connection._do_amqp_open()
+
+    sent = transport.sent_frames[0][1]
+    assert isinstance(sent, OpenFrame)
+    assert sent.idle_timeout == advertised
+
+
+async def test_connection_open_rejects_max_frame_size_below_spec_minimum() -> None:
+    connection = AmqpConnection(ConnectionConfig(host="h"))
+    transport = FakeTransport(
+        protocol_headers=[AMQP_HEADER],
+        frames=[(0, OpenFrame(container_id="remote", max_frame_size=511))],
+    )
+
+    with (
+        patch.object(connection, "_transport", transport),
+        pytest.raises(ProtocolError, match="max-frame-size 511 is below the spec minimum of 512"),
+    ):
+        await connection._do_amqp_open()
+
+
+@pytest.mark.parametrize(
+    ("username", "password", "expected"),
+    [
+        pytest.param("u", "p", "PLAIN", id="credentials_win_over_tls"),
+        pytest.param("u", None, "EXTERNAL", id="no_password_uses_certificate"),
+    ],
+)
+async def test_connection_sasl_mechanism_choice_with_tls(
+    username: str,
+    password: str | None,
+    expected: str,
+) -> None:
+    connection = AmqpConnection(
+        ConnectionConfig(
+            host="h",
+            username=username,
+            password=password,
+            ssl_context=ssl.create_default_context(),
+        ),
+    )
+    transport = FakeTransport(protocol_headers=[], frames=[(0, SASLOutcome(code=0))])
+
+    with patch.object(connection, "_transport", transport):
+        await connection._sasl_authenticate(["EXTERNAL", "PLAIN"])
+
+    sasl_init = transport.sent_frames[0][1]
+    assert isinstance(sasl_init, SASLInit)
+    assert sasl_init.mechanism == expected
+
+
+async def test_connection_read_loop_closes_silent_peer_after_idle_timeout() -> None:
+    connection = AmqpConnection(ConnectionConfig(host="h", idle_timeout=0.01))
+    connection._state_machine._state = ConnectionState.OPENED
+
+    with (
+        patch.object(
+            connection._transport,
+            "read_frame",
+            new_callable=AsyncMock,
+            side_effect=IdleTimeoutError("silent"),
+        ),
+        patch.object(
+            connection._transport,
+            "send_performative",
+            new_callable=AsyncMock,
+        ) as send,
+        patch.object(connection._transport, "close", new_callable=AsyncMock) as close_transport,
+        patch.object(connection, "_handle_unexpected_close", new_callable=AsyncMock),
+    ):
+        await connection._read_loop()
+
+    send.assert_awaited_once()
+    close = send.call_args.args[1]
+    assert isinstance(close, CloseFrame)
+    assert close.error is not None
+    assert close.error.condition == "amqp:resource-limit-exceeded"
+    close_transport.assert_awaited_once()
+    assert connection.state == ConnectionState.ERROR
+
+
+def test_connection_passes_idle_timeout_to_transport() -> None:
+    connection = AmqpConnection(ConnectionConfig(host="h", idle_timeout=4.0))
+
+    assert connection._transport._config.idle_timeout == 4.0
+
+
+async def test_connection_idle_timeout_on_stopping_connection_sends_nothing() -> None:
+    connection = AmqpConnection(ConnectionConfig(host="h", idle_timeout=0.01))
+    connection._state_machine._state = ConnectionState.ERROR
+    connection._stop_event.set()
+
+    with (
+        patch.object(
+            connection._transport,
+            "send_performative",
+            new_callable=AsyncMock,
+        ) as send,
+        patch.object(connection._transport, "close", new_callable=AsyncMock),
+    ):
+        await connection._handle_idle_timeout()
+
+    send.assert_not_awaited()
+    assert connection.state == ConnectionState.ERROR

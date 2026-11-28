@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import ssl
 from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager, suppress
 from typing import TYPE_CHECKING, Any
@@ -8,12 +9,13 @@ from urllib.parse import quote, urlparse
 from uuid import uuid4
 
 from repid.connections.abc import CapabilitiesT, Intake, SentMessageT, SubscriberT
-from repid.connections.amqp._uamqp.message import Properties
+from repid.connections.amqp._uamqp.message import Header, Properties
 from repid.connections.amqp.protocol import (
     AmqpConnection,
     ConnectionConfig,
     ManagedSession,
 )
+from repid.connections.amqp.protocol.session import DEFAULT_SESSION_WINDOW
 from repid.connections.amqp.subscriber import AmqpSubscriber
 
 logger = logging.getLogger("repid.connections.amqp")
@@ -51,9 +53,23 @@ class AmqpServer:
         subscribe_naming_strategy: Callable[[str], str] | None = None,
         session_window: int | None = None,
         prefetch: int = 0,
+        ssl_context: ssl.SSLContext | None = None,
+        idle_timeout: float | None = 60.0,
     ) -> None:
+        """
+        Args:
+            dsn: Broker address, e.g. `amqp://user:pass@host:5672`. The `amqps` scheme turns on
+                TLS with the system's default trust store, on port 5671 unless one is given.
+            ssl_context: TLS settings, e.g. for a private CA or a client certificate. Passing
+                one turns on TLS whatever the scheme.
+            idle_timeout: Seconds without any data from the broker before the connection is
+                treated as dead and re-established. The broker is asked to heartbeat at least
+                twice in that time. `None` disables the check.
+        """
         if prefetch < 0:
             raise ValueError("prefetch must be non-negative")
+        if idle_timeout is not None and idle_timeout <= 0:
+            raise ValueError("idle_timeout must be greater than 0")
         self.dsn = dsn
         # Deliveries held beyond the worker's message limit, as extra link credit.
         self._prefetch = prefetch
@@ -82,8 +98,14 @@ class AmqpServer:
         self._host = f"{parsed.hostname}:{parsed.port}" if parsed.port else str(parsed.hostname)
         self._pathname = parsed.path if parsed.path != "/" else None
 
+        self._protocol = parsed.scheme or "amqp"
+        if ssl_context is None and self._protocol == "amqps":
+            ssl_context = ssl.create_default_context()
+        self._ssl_context = ssl_context
+        self._idle_timeout = idle_timeout
+
         self._conn_host = parsed.hostname or "localhost"
-        self._conn_port = parsed.port or 5672
+        self._conn_port = parsed.port or (5671 if ssl_context is not None else 5672)
         self._conn_username = parsed.username
         self._conn_password = parsed.password
         if session_window is not None and session_window <= 0:
@@ -114,7 +136,7 @@ class AmqpServer:
 
     @property
     def protocol(self) -> str:
-        return "amqp"
+        return self._protocol
 
     @property
     def pathname(self) -> str | None:
@@ -182,21 +204,15 @@ class AmqpServer:
                     await self._connection.close()
                 self._connection = None
                 self._managed_session = None
-            if self._session_window is None:
-                config = ConnectionConfig(
-                    host=self._conn_host,
-                    port=self._conn_port,
-                    username=self._conn_username,
-                    password=self._conn_password,
-                )
-            else:
-                config = ConnectionConfig(
-                    host=self._conn_host,
-                    port=self._conn_port,
-                    username=self._conn_username,
-                    password=self._conn_password,
-                    session_window=self._session_window,
-                )
+            config = ConnectionConfig(
+                host=self._conn_host,
+                port=self._conn_port,
+                username=self._conn_username,
+                password=self._conn_password,
+                ssl_context=self._ssl_context,
+                idle_timeout=self._idle_timeout,
+                session_window=self._session_window or DEFAULT_SESSION_WINDOW,
+            )
             self._connection = AmqpConnection(config)
             try:
                 await self._connection.connect()
@@ -282,6 +298,9 @@ class AmqpServer:
 
         # Prepare server-specific parameters for uAMQP
         header = params.get("header")
+        if header is None:
+            # The spec's default is non-durable, which lets a broker drop messages on restart.
+            header = Header(durable=True)
         properties = params.get("properties")
         message_reply_to = message.reply_to
         message_content_type = message.content_type

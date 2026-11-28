@@ -59,8 +59,16 @@ class ConnectionTimeoutError(TransportError):
     """Raised when connection times out."""
 
 
+class IdleTimeoutError(TransportError):
+    """No data arrived from the peer within the idle timeout."""
+
+
 class FrameError(TransportError):
     """Raised when frame parsing fails."""
+
+
+# Largest piece of a frame body read at once, so slow but steady peers count as active.
+_READ_CHUNK_SIZE = 64 * 1024
 
 
 # =============================================================================
@@ -81,6 +89,8 @@ class TransportConfig:
     tcp_keepalive_interval: int = 10  # Seconds between probes
     tcp_keepalive_count: int = 6  # Number of failed probes before disconnect
     read_buffer_size: int = 65536
+    # Seconds a frame read may wait without receiving any data; None waits forever.
+    idle_timeout: float | None = None
 
 
 # =============================================================================
@@ -441,7 +451,7 @@ class AmqpTransport:
 
             # Read header first
             try:
-                header_data = await self._reader.readexactly(8)
+                header_data = await self._read_while_active(self._reader, 8)
             except asyncio.IncompleteReadError:
                 raise ConnectionClosedError("Connection closed by server") from None
 
@@ -466,7 +476,7 @@ class AmqpTransport:
             body_size = size - FRAME_HEADER_SIZE
             if body_size > 0:
                 try:
-                    payload = await self._reader.readexactly(body_size)
+                    payload = await self._read_while_active(self._reader, body_size)
                 except asyncio.IncompleteReadError:
                     raise ConnectionClosedError("Connection closed mid-frame") from None
 
@@ -487,6 +497,27 @@ class AmqpTransport:
             self._metrics.last_read_time = time.monotonic()
 
             return channel, performative
+
+    async def _read_while_active(self, reader: asyncio.StreamReader, n: int) -> bytes:
+        """
+        Read exactly n bytes, failing only if no data arrives for a whole idle timeout.
+
+        A large frame trickling in keeps the connection alive, because the timeout applies to
+        each chunk. readexactly consumes nothing until it completes, so a timeout loses no data.
+
+        Raises:
+            IdleTimeoutError: If a chunk does not arrive within the idle timeout
+        """
+        data = bytearray()
+        while len(data) < n:
+            try:
+                async with asyncio.timeout(self._config.idle_timeout):
+                    data += await reader.readexactly(min(_READ_CHUNK_SIZE, n - len(data)))
+            except TimeoutError:
+                raise IdleTimeoutError(
+                    f"No data received for {self._config.idle_timeout}s",
+                ) from None
+        return bytes(data)
 
     async def send_performative(
         self,

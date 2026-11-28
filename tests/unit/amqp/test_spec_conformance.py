@@ -658,3 +658,48 @@ async def test_spec_link_logs_partner_detach_error(caplog: pytest.LogCaptureFixt
         )
 
     assert [r.message for r in caplog.records] == ["link.detach.error"]
+
+
+async def test_spec_handle_of_link_detached_before_attach_waits_for_partner() -> None:
+    session = await _mapped_session()
+    pending = SenderLink(session, "pending", "q", session._allocate_handle())
+    session._links[pending.name] = pending
+    session._links_by_handle[pending._handle] = pending
+    pending._state_machine.transition_sync("send_attach")
+
+    await pending.detach()
+
+    assert session._allocate_handle() == 1
+
+    # The partner's ATTACH crossed our DETACH; the handle stays taken until its DETACH reply.
+    await session._handle_attach(AttachFrame(name="pending", handle=9, role=True))
+    assert session._allocate_handle() == 1
+
+    await session._handle_detach(DetachFrame(handle=9, closed=True))
+    assert session._allocate_handle() == 0
+
+
+async def test_spec_failed_drain_reply_keeps_send_outcome() -> None:
+    sender, connection = _attached_sender()
+    release = asyncio.Event()
+
+    async def slow_send(*_args: object, **_kwargs: object) -> None:
+        await release.wait()
+
+    with (
+        patch.object(sender, "_send", side_effect=slow_send),
+        patch.object(connection, "send_performative", side_effect=ConnectionError("gone")),
+    ):
+        sending = asyncio.create_task(sender.send(b"x"))
+        await wait_until(lambda: sender._pending_sends == 1)
+        await sender._handle_flow(_flow(delivery_count=0, link_credit=5, drain=True))
+
+        release.set()
+        await sending  # must not raise: the delivery itself succeeded
+
+    assert (sender._delivery_count, sender.link_credit) == (5, 0)
+
+
+def test_spec_empty_array_of_unsupported_type_raises_value_error() -> None:
+    with pytest.raises(ValueError, match="empty array of described values"):
+        encode._encode_typed_array(bytearray(), [], AMQPTypes.described)

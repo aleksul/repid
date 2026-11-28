@@ -9,6 +9,7 @@ import pytest
 from repid import Concurrency
 from repid.connections.abc import ReceivedMessageT
 from repid.connections.sqs import SqsServer
+from repid.connections.sqs import subscriber as sqs_subscriber
 from repid.connections.sqs.message import SqsReceivedMessage
 from repid.connections.sqs.subscriber import SqsSubscriber
 from tests.intake import callback_intake, idle_intake
@@ -606,7 +607,7 @@ async def test_sqs_skips_messages_that_fail_to_build(caplog: pytest.LogCaptureFi
     )
     with (
         patch.object(server, "_get_queue_url", return_value="queue-url"),
-        patch("repid.connections.sqs.subscriber.SqsReceivedMessage", side_effect=build),
+        patch.object(sqs_subscriber, "SqsReceivedMessage", side_effect=build),
     ):
         subscriber = await server.subscribe(
             intake=callback_intake({"a": callback}, Concurrency(messages=2)),

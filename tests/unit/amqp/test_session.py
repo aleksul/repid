@@ -284,7 +284,8 @@ async def test_session_create_sender_not_mapped() -> None:
     with patch.object(links, "SenderLink", fake_sender_link):
         create_task = asyncio.create_task(session.create_sender("test-address"))
 
-        await asyncio.sleep(0.01)
+        await asyncio.sleep(0)
+        assert not create_task.done()
 
         await session._state_machine.transition("recv_begin")
         session._ready.set()
@@ -337,7 +338,8 @@ async def test_session_create_receiver_not_mapped() -> None:
     with patch.object(links, "ReceiverLink", fake_receiver_link):
         create_task = asyncio.create_task(session.create_receiver("test-address", callback))
 
-        await asyncio.sleep(0.01)
+        await asyncio.sleep(0)
+        assert not create_task.done()
 
         await session._state_machine.transition("recv_begin")
         session._ready.set()

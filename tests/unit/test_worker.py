@@ -219,8 +219,20 @@ async def test_worker_run_graceful_shutdown() -> None:
             register_signals=[signal.SIGUSR1],
         )
 
-        task = asyncio.create_task(worker.run())
-        await asyncio.sleep(0.1)  # wait for the worker to start
+        registered = asyncio.Event()
+        register_signals = worker._register_signals
+
+        def register(
+            loop: asyncio.AbstractEventLoop,
+            runner: _Runner,
+        ) -> tuple[signal.Signals, ...]:
+            signals = register_signals(loop, runner)
+            registered.set()
+            return signals
+
+        with patch.object(worker, "_register_signals", side_effect=register):
+            task = asyncio.create_task(worker.run())
+            await asyncio.wait_for(registered.wait(), timeout=3.0)
 
         signal.raise_signal(signal.SIGUSR1)
 
@@ -244,8 +256,20 @@ async def test_worker_run_cancel() -> None:
             register_signals=[signal.SIGUSR1],
         )
 
-        task = asyncio.create_task(worker.run())
-        await asyncio.sleep(0.1)  # wait for the worker to start
+        registered = asyncio.Event()
+        register_signals = worker._register_signals
+
+        def register(
+            loop: asyncio.AbstractEventLoop,
+            runner: _Runner,
+        ) -> tuple[signal.Signals, ...]:
+            signals = register_signals(loop, runner)
+            registered.set()
+            return signals
+
+        with patch.object(worker, "_register_signals", side_effect=register):
+            task = asyncio.create_task(worker.run())
+            await asyncio.wait_for(registered.wait(), timeout=3.0)
 
         task.cancel()
 

@@ -47,7 +47,7 @@ def _batcher(m: received_message.PubsubReceivedMessage) -> _FakeBatcher:
 
 def test_basic_properties(msg: received_message.PubsubReceivedMessage) -> None:
     assert msg.payload == b"data"
-    assert msg.headers == {"key": "val", "content_type": "json"}
+    assert msg.headers == {"key": "val"}
     assert msg.content_type == "json"
     assert msg.reply_to is None
     assert msg.channel == "chan1"
@@ -439,3 +439,25 @@ async def test_redelivery_waits_for_in_flight_deadline_extension(
             await keep_alive_task
         await batcher.stop()
     assert applied == ([300] if race == "ack" else [300, delay])
+
+
+def test_received_message_hides_transport_attributes() -> None:
+    message = received_message.PubsubReceivedMessage(
+        raw_message=proto.PubsubMessage(
+            data=b"data",
+            attributes={"key": "val", "content_type": "json", "reply_to": "replies"},
+            message_id="msg1",
+        ),
+        ack_id="ack1",
+        delivery_attempt=1,
+        subscription_path="sub1",
+        channel_name="chan1",
+        server=MagicMock(_control_batcher=_FakeBatcher()),
+        stream_ack_deadline_seconds=300,
+    )
+
+    assert (message.headers, message.content_type, message.reply_to) == (
+        {"key": "val"},
+        "json",
+        "replies",
+    )

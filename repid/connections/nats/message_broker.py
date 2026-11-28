@@ -40,6 +40,9 @@ logger = logging.getLogger("repid.connections.nats")
 
 # JetStream reports these if another worker creates or binds a durable first.
 _DURABLE_CREATE_CONFLICTS = {10013, 10105, 10148}
+_CONTENT_TYPE_HEADER = "content-type"
+_REPLY_TO_HEADER = "reply-to"
+_TRANSPORT_HEADERS = frozenset({_CONTENT_TYPE_HEADER, _REPLY_TO_HEADER})
 
 
 def _delivery_ack_wait(config: ConsumerConfig, msg: Msg) -> float | None:
@@ -118,17 +121,24 @@ class NatsReceivedMessage(ReceivedMessageT):
     @property
     def headers(self) -> dict[str, str] | None:
         if self._msg.headers:
-            return dict(self._msg.headers)
+            return {
+                key: value
+                for key, value in self._msg.headers.items()
+                if key not in _TRANSPORT_HEADERS
+            }
         return None
 
     @property
     def content_type(self) -> str | None:
         if self._msg.headers:
-            return self._msg.headers.get("content-type")
+            return self._msg.headers.get(_CONTENT_TYPE_HEADER)
         return None
 
     @property
     def reply_to(self) -> str | None:
+        # JetStream takes the reply subject for acknowledgments, so reply_to travels in a header.
+        if self._msg.headers and (reply_to := self._msg.headers.get(_REPLY_TO_HEADER)):
+            return reply_to
         reply = self._msg.reply
         if isinstance(reply, str) and reply and not reply.startswith("$JS.ACK"):
             return reply
@@ -207,7 +217,7 @@ class NatsReceivedMessage(ReceivedMessageT):
         if dlq is None:
             await self._msg.term()
             return
-        headers = self.headers or {}
+        headers = dict(self._msg.headers or {})
         headers["x-repid-original-channel"] = self._channel
         await self._publish_then_ack(
             MessageAction.nacked,
@@ -240,7 +250,7 @@ class NatsReceivedMessage(ReceivedMessageT):
 
         reply_headers = dict(headers) if headers else {}
         if content_type:
-            reply_headers["content-type"] = content_type
+            reply_headers[_CONTENT_TYPE_HEADER] = content_type
 
         # Reply then ack as one reserved unit: another settlement cannot
         # interleave, since _action is already reserved.
@@ -615,7 +625,7 @@ class NatsServer(ServerT):
 
         headers = dict(message.headers) if message.headers else {}
         if message.content_type:
-            headers["content-type"] = message.content_type
+            headers[_CONTENT_TYPE_HEADER] = message.content_type
         publish_params = dict(server_specific_parameters or {})
         reply_candidate = publish_params.pop("reply", None)
         reply_to = (
@@ -623,6 +633,8 @@ class NatsServer(ServerT):
             if isinstance(reply_candidate, str)
             else (message.reply_to if isinstance(message.reply_to, str) else None)
         )
+        if reply_to is not None:
+            headers[_REPLY_TO_HEADER] = reply_to
 
         if self._js is not None:
             await self._js.publish(channel, message.payload, headers=headers)

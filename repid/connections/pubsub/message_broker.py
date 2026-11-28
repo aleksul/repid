@@ -33,6 +33,7 @@ from .protocol import (
     create_channel,
     parse_dsn,
 )
+from .protocol.constants import CONTENT_TYPE_ATTRIBUTE, REPLY_TO_ATTRIBUTE
 
 if TYPE_CHECKING:
     from repid.asyncapi.models.common import ServerBindingsObject
@@ -532,7 +533,9 @@ class PubsubServer:
         if message.headers is not None:
             attributes.update({str(k): str(v) for k, v in message.headers.items()})
         if message.content_type is not None:
-            attributes.setdefault("content_type", message.content_type)
+            attributes.setdefault(CONTENT_TYPE_ATTRIBUTE, message.content_type)
+        if message.reply_to is not None:
+            attributes.setdefault(REPLY_TO_ATTRIBUTE, message.reply_to)
 
         if server_specific_parameters is not None:
             extra_attributes = server_specific_parameters.get("attributes")

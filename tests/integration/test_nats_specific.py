@@ -39,7 +39,7 @@ async def test_nats_publish_subscribe(nats_connection: NatsServer) -> None:
 
         async def cb(msg: ReceivedMessageT) -> None:
             hit.append(msg)
-            assert msg.headers == {"x": "y", "content-type": "text/plain"}
+            assert msg.headers == {"x": "y"}
             assert msg.content_type == "text/plain"
             assert msg.channel == "another"
             assert msg.action is None
@@ -222,7 +222,7 @@ async def test_nats_received_message_properties_none() -> None:
 
 async def test_nats_received_message_reply_fallback_to_core_nats() -> None:
     server = NatsServer("nats://localhost:4222", dlq_topic_strategy=None)
-    mock_msg = Mock(ack=AsyncMock(), reply="mock_reply")
+    mock_msg = Mock(ack=AsyncMock(), headers=None, reply="mock_reply")
     wrapped = NatsReceivedMessage(mock_msg, server, "test")
 
     server._js = None
@@ -257,7 +257,7 @@ async def test_nats_received_message_nack_fallback_to_core_nats_dlq() -> None:
 
 async def test_nats_received_message_reply_connection_error_calls_nak() -> None:
     server = NatsServer("nats://localhost:4222", dlq_topic_strategy=None)
-    mock_msg = Mock(ack=AsyncMock(), nak=AsyncMock(), reply="test.reply")
+    mock_msg = Mock(ack=AsyncMock(), headers=None, nak=AsyncMock(), reply="test.reply")
     wrapped = NatsReceivedMessage(mock_msg, server, "test")
 
     server._js = None
@@ -274,7 +274,7 @@ async def test_nats_received_message_reply_connection_error_calls_nak() -> None:
 
 async def test_nats_received_message_reply_requires_channel_or_reply_to() -> None:
     server = NatsServer("nats://localhost:4222", dlq_topic_strategy=None)
-    mock_msg = Mock(ack=AsyncMock(), nak=AsyncMock())
+    mock_msg = Mock(ack=AsyncMock(), headers=None, nak=AsyncMock())
     wrapped = NatsReceivedMessage(mock_msg, server, "test")
 
     server._js = None
@@ -287,7 +287,7 @@ async def test_nats_received_message_reply_requires_channel_or_reply_to() -> Non
 
 async def test_nats_received_message_reply_uses_js_client() -> None:
     server = NatsServer("nats://localhost:4222", dlq_topic_strategy=None)
-    mock_msg = Mock(ack=AsyncMock(), reply="reply.target")
+    mock_msg = Mock(ack=AsyncMock(), headers=None, reply="reply.target")
     wrapped = NatsReceivedMessage(mock_msg, server, "test")
 
     mock_js = Mock(publish=AsyncMock())
@@ -325,7 +325,7 @@ async def test_nats_publish_with_correlation_and_reply_to() -> None:
         "test_pub",
         b"test",
         reply="reply.topic",
-        headers={"x": "1", "content-type": "text/plain"},
+        headers={"x": "1", "content-type": "text/plain", "reply-to": "reply.topic"},
     )
 
 
@@ -345,7 +345,7 @@ async def test_nats_received_message_nack_connection_error_calls_nak() -> None:
 
 async def test_nats_received_message_nack_no_dlq_calls_term() -> None:
     server = NatsServer("nats://localhost:4222", dlq_topic_strategy=None)
-    mock_msg = Mock(ack=AsyncMock(), term=AsyncMock())
+    mock_msg = Mock(ack=AsyncMock(), headers=None, term=AsyncMock())
     wrapped = NatsReceivedMessage(mock_msg, server, "test")
 
     server._js = None

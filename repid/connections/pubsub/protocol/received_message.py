@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any
 
 from repid.connections.abc import MessageAction
 
+from .constants import CONTENT_TYPE_ATTRIBUTE, REPLY_TO_ATTRIBUTE, TRANSPORT_ATTRIBUTES
 from .control_batcher import OperationInProgressOnCancellation, PubsubControlBatcher
 from .proto import PubsubMessage
 
@@ -53,16 +54,20 @@ class PubsubReceivedMessage:
     @property
     def headers(self) -> dict[str, str] | None:
         if self._raw_message.attributes:
-            return dict(self._raw_message.attributes)
+            return {
+                key: value
+                for key, value in self._raw_message.attributes.items()
+                if key not in TRANSPORT_ATTRIBUTES
+            }
         return None
 
     @property
     def content_type(self) -> str | None:
-        return self._raw_message.attributes.get("content_type")
+        return self._raw_message.attributes.get(CONTENT_TYPE_ATTRIBUTE)
 
     @property
     def reply_to(self) -> str | None:
-        return self._raw_message.attributes.get("reply_to")
+        return self._raw_message.attributes.get(REPLY_TO_ATTRIBUTE)
 
     @property
     def channel(self) -> str:

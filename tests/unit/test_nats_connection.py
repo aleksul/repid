@@ -21,6 +21,7 @@ from repid.connections.nats.message_broker import (
     NatsSubscriber,
     _delivery_ack_wait,
 )
+from repid.data import MessageData
 from tests.intake import callback_intake
 
 
@@ -867,3 +868,51 @@ async def test_nats_cancelled_binding_does_not_raise_from_callback() -> None:
 
     assert binding not in subscriber._bindings
     await subscriber.close()
+
+
+async def _nats_wire_headers(message: MessageData) -> dict[str, str]:
+    server = NatsServer("nats://localhost:4222")
+    server._nc = MagicMock(is_connected=True)
+    server._js = MagicMock(publish=AsyncMock())
+    await server.publish(channel="chan", message=message)
+    headers: dict[str, str] = server._js.publish.await_args.kwargs["headers"]
+    return headers
+
+
+async def test_nats_publish_round_trips_reply_to_and_content_type() -> None:
+    headers = await _nats_wire_headers(
+        MessageData(
+            payload=b"job",
+            headers={"x-trace": "1"},
+            content_type="text/plain",
+            reply_to="replies",
+        ),
+    )
+
+    message = _make_nats_received_message(
+        MagicMock(data=b"job", headers=headers, reply="$JS.ACK.stream.durable.1.1.1.1.1"),
+    )
+
+    assert (message.headers, message.content_type, message.reply_to) == (
+        {"x-trace": "1"},
+        "text/plain",
+        "replies",
+    )
+
+
+async def test_nats_dead_letter_keeps_reply_to_and_content_type() -> None:
+    server = NatsServer("nats://localhost:4222")
+    server._js = MagicMock(publish=AsyncMock())
+    wire = {"x-trace": "1", "content-type": "text/plain", "reply-to": "replies"}
+    message = NatsReceivedMessage(
+        MagicMock(data=b"job", headers=wire, reply="$JS.ACK.x", ack=AsyncMock()),
+        server,
+        "chan",
+    )
+
+    await message.nack()
+
+    assert server._js.publish.await_args.kwargs["headers"] == {
+        **wire,
+        "x-repid-original-channel": "chan",
+    }

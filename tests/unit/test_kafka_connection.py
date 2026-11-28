@@ -15,6 +15,7 @@ from repid.connections.kafka import message_broker
 from repid.connections.kafka.message import KafkaReceivedMessage
 from repid.connections.kafka.message_broker import KafkaServer
 from repid.connections.kafka.subscriber import KafkaSubscriber, _PartitionDeliveryState
+from repid.data import MessageData
 from tests.intake import callback_intake
 
 _Disposition = Callable[[KafkaReceivedMessage], Coroutine[object, None, None]]
@@ -989,3 +990,55 @@ async def test_kafka_cancelled_settlement_has_no_error_to_retrieve() -> None:
         await task
 
     KafkaReceivedMessage._retrieve_settlement_error(task)
+
+
+async def _kafka_wire_headers(message: MessageData) -> list[tuple[str, bytes]]:
+    server = KafkaServer("localhost:9092")
+    producer = MagicMock(send_and_wait=AsyncMock())
+    server._producer = producer
+    await server.publish(channel="topic", message=message)
+    headers: list[tuple[str, bytes]] = producer.send_and_wait.await_args.kwargs["headers"]
+    return headers
+
+
+def _kafka_received(server: KafkaServer, headers: list[tuple[str, bytes]]) -> KafkaReceivedMessage:
+    record = MagicMock(topic="topic", partition=0, offset=0, value=b"job", headers=headers)
+    return KafkaReceivedMessage(server, record, AsyncMock(), is_owned=lambda: True)
+
+
+async def test_kafka_publish_round_trips_reply_to_and_content_type() -> None:
+    headers = await _kafka_wire_headers(
+        MessageData(
+            payload=b"job",
+            headers={"x-trace": "1"},
+            content_type="text/plain",
+            reply_to="replies",
+        ),
+    )
+
+    message = _kafka_received(KafkaServer("localhost:9092"), headers)
+
+    assert (message.headers, message.content_type, message.reply_to) == (
+        {"x-trace": "1"},
+        "text/plain",
+        "replies",
+    )
+
+
+async def test_kafka_reject_republish_keeps_reply_to_and_content_type() -> None:
+    server = KafkaServer("localhost:9092")
+    producer = MagicMock(send_and_wait=AsyncMock())
+    server._producer = producer
+    message = _kafka_received(
+        server,
+        [("x-trace", b"1"), ("content-type", b"text/plain"), ("reply-to", b"replies")],
+    )
+
+    await message.reject()
+
+    republished = _kafka_received(server, producer.send_and_wait.await_args.kwargs["headers"])
+    assert (republished.headers, republished.content_type, republished.reply_to) == (
+        {"x-trace": "1"},
+        "text/plain",
+        "replies",
+    )

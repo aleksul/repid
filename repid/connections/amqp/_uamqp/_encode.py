@@ -666,6 +666,9 @@ def _encode_array(
     count = len(cast(Sized, value))
     encoded_size = 0
     encoded_values = bytearray()
+    if count == 0:
+        # An array always carries one element constructor (Part 1 §1.6.22), even when empty.
+        encoded_values.extend(ConstructorBytes.null)
     first_item = True
     element_type = None
     for item in value:
@@ -701,6 +704,9 @@ def _encode_typed_array(
     for index, item in enumerate(value):
         encoder(encoded_values, item, with_constructor=index == 0, use_smallest=False)
     count = len(value)
+    if count == 0:
+        # An array always carries one element constructor (Part 1 §1.6.22), even when empty.
+        encoded_values.extend(_EMPTY_ARRAY_CONSTRUCTORS[amqp_type])
     if count <= MIN_MAX_LIST_SIZE and len(encoded_values) < MIN_MAX_LIST_SIZE:
         output.extend(_construct(ConstructorBytes.array_small, with_constructor))
         output.extend(struct.pack(">B", len(encoded_values) + 1))
@@ -710,6 +716,35 @@ def _encode_typed_array(
         output.extend(struct.pack(">L", len(encoded_values) + 4))
         output.extend(struct.pack(">L", count))
     output.extend(encoded_values)
+
+
+# The constructor an element of each type gets in an array (the wide form, as for non-empty ones).
+_EMPTY_ARRAY_CONSTRUCTORS: dict[AMQPTypes, bytes] = {
+    AMQPTypes.null: ConstructorBytes.null,
+    AMQPTypes.boolean: ConstructorBytes.bool,
+    AMQPTypes.ubyte: ConstructorBytes.ubyte,
+    AMQPTypes.byte: ConstructorBytes.byte,
+    AMQPTypes.ushort: ConstructorBytes.ushort,
+    AMQPTypes.short: ConstructorBytes.short,
+    AMQPTypes.uint: ConstructorBytes.uint_large,
+    AMQPTypes.int: ConstructorBytes.int_large,
+    AMQPTypes.ulong: ConstructorBytes.ulong_large,
+    AMQPTypes.long: ConstructorBytes.long_large,
+    AMQPTypes.float: ConstructorBytes.float,
+    AMQPTypes.double: ConstructorBytes.double,
+    AMQPTypes.decimal32: b"\x74",
+    AMQPTypes.decimal64: b"\x84",
+    AMQPTypes.decimal128: b"\x94",
+    AMQPTypes.char: b"\x73",
+    AMQPTypes.timestamp: ConstructorBytes.timestamp,
+    AMQPTypes.uuid: ConstructorBytes.uuid,
+    AMQPTypes.binary: ConstructorBytes.binary_large,
+    AMQPTypes.string: ConstructorBytes.string_large,
+    AMQPTypes.symbol: ConstructorBytes.symbol_large,
+    AMQPTypes.list: ConstructorBytes.list_large,
+    AMQPTypes.map: ConstructorBytes.map_large,
+    AMQPTypes.array: ConstructorBytes.array_large,
+}
 
 
 def _encode_described(
@@ -847,6 +882,42 @@ def _encode_annotations(
     _encode_map(output, typed_items)
 
 
+def _symbol_key(key: Any) -> Any:
+    if isinstance(key, str):
+        return {TYPE: AMQPTypes.symbol.value, VALUE: key}
+    if isinstance(key, (bytes, bytearray)):
+        return {TYPE: AMQPTypes.symbol.value, VALUE: bytes(key)}
+    return key
+
+
+def _encode_fields(
+    output: bytearray,
+    value: dict[Any, Any] | Iterable[tuple[Any, Any]],
+) -> None:
+    """Encode a `fields` map, whose keys are symbols (Part 2 §2.8.16)."""
+    items = value.items() if isinstance(value, dict) else value
+    _encode_map(output, [(_symbol_key(key), data) for key, data in items])
+
+
+def _encode_filter_set(
+    output: bytearray,
+    value: dict[Any, Any] | Iterable[tuple[Any, Any]],
+) -> None:
+    """Encode a filter-set: symbol keys, described filters with symbol or ulong descriptors."""
+    items = value.items() if isinstance(value, dict) else value
+    normalized: list[tuple[Any, Any]] = []
+    for key, data in items:
+        if isinstance(data, tuple):
+            descriptor, filter_value = cast(tuple[Any, Any], data)
+            if isinstance(descriptor, int) and not isinstance(descriptor, bool):
+                descriptor = {TYPE: AMQPTypes.ulong.value, VALUE: descriptor}
+            else:
+                descriptor = _symbol_key(descriptor)
+            data = {TYPE: AMQPTypes.described.value, VALUE: (descriptor, filter_value)}  # noqa: PLW2901
+        normalized.append((_symbol_key(key), data))
+    _encode_map(output, normalized)
+
+
 def _encode_application_properties(
     output: bytearray,
     value: dict[Any, Any] | Iterable[tuple[Any, Any]],
@@ -910,6 +981,12 @@ def _encode_performative_value(
         return
     if type_ == FieldDefinition.app_properties:
         _encode_application_properties(output, value)
+        return
+    if type_ in (FieldDefinition.fields, FieldDefinition.node_properties):
+        _encode_fields(output, value)
+        return
+    if type_ == FieldDefinition.filter_set:
+        _encode_filter_set(output, value)
         return
     if isinstance(type_, AMQPTypes) and isinstance(value, list):
         _encode_typed_array(output, value, type_)

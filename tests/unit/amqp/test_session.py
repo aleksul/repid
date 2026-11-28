@@ -27,6 +27,7 @@ from repid.connections.amqp.protocol.connection import (
 from repid.connections.amqp.protocol.links import ReceiverLink, SenderLink, _ReceivedHeaders
 from repid.connections.amqp.protocol.session import Session, SessionError
 from repid.connections.amqp.protocol.states import (
+    LinkState,
     SessionState,
 )
 
@@ -184,6 +185,7 @@ async def test_session_remove_link() -> None:
         name: str = "test-link"
         _handle: int = 5
         _remote_handle: int | None = 10
+        state: LinkState = LinkState.DETACHED
 
     connection = FakeConnection()
     session = Session(cast(AmqpConnection, connection), channel=1)

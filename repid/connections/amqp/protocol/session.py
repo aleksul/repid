@@ -25,7 +25,7 @@ from repid.connections.amqp._uamqp.performatives import (
 )
 
 from . import links
-from .states import SessionState, SessionStateMachine
+from .states import LinkState, SessionState, SessionStateMachine
 
 if TYPE_CHECKING:
     from .connection import AmqpConnection
@@ -35,6 +35,7 @@ logger = logging.getLogger("repid.connections.amqp.protocol")
 
 DEFAULT_SESSION_WINDOW = 65535
 UINT32_HALF_RANGE = 0x80000000
+UINT32_MAX = 0xFFFFFFFF
 
 
 class SessionError(Exception):
@@ -78,7 +79,9 @@ class Session:
         self._links: dict[str, SenderLink | ReceiverLink] = {}  # by name
         self._links_by_handle: dict[int, SenderLink | ReceiverLink] = {}  # by local handle
         self._links_by_remote_handle: dict[int, SenderLink | ReceiverLink] = {}  # by remote handle
-        self._next_handle = 0
+        # Local handles whose DETACH we sent, keyed by the partner's handle, until it answers.
+        self._detaching_handles: dict[int, int] = {}
+        self._remote_handle_max = UINT32_MAX
         self._receiver_prefetch_total = 0
 
         # Flow control
@@ -324,6 +327,7 @@ class Session:
         """Handle BEGIN frame (session mapped)."""
         self._remote_incoming_window = begin.incoming_window or 0
         self._remote_outgoing_window = begin.outgoing_window or 0
+        self._remote_handle_max = begin.handle_max
         self._next_incoming_id = begin.next_outgoing_id
         if self._remote_incoming_window > 0:
             self._remote_incoming_window_available.set()
@@ -388,7 +392,7 @@ class Session:
         if handle in self._links_by_remote_handle:
             link = self._links_by_remote_handle[handle]
             await link._handle_detach(detach)
-        else:
+        elif self._detaching_handles.pop(handle, None) is None:
             logger.warning(
                 "session.detach.unknown_handle",
                 extra={"channel": self._channel, "handle": handle},
@@ -469,9 +473,21 @@ class Session:
     # -------------------------------------------------------------------------
 
     def _allocate_handle(self) -> int:
-        """Allocate a new link handle."""
-        handle = self._next_handle
-        self._next_handle += 1
+        """
+        Allocate the lowest free link handle (Part 2 §2.7.2).
+
+        A handle stays in use until both DETACH frames are exchanged, and must not exceed the
+        partner's handle-max.
+
+        Raises:
+            SessionError: If every handle up to the partner's handle-max is in use
+        """
+        in_use = self._links_by_handle.keys() | set(self._detaching_handles.values())
+        handle = next(h for h in range(len(in_use) + 1) if h not in in_use)
+        if handle > self._remote_handle_max:
+            raise SessionError(
+                f"No free link handle: the partner's handle-max is {self._remote_handle_max}",
+            )
         return handle
 
     async def create_sender(
@@ -594,3 +610,6 @@ class Session:
             del self._links_by_handle[link._handle]
         if link._remote_handle is not None and link._remote_handle in self._links_by_remote_handle:
             del self._links_by_remote_handle[link._remote_handle]
+        if link._remote_handle is not None and link.state is LinkState.DETACH_SENT:
+            # The partner has not answered our DETACH yet, so the handle is still in use.
+            self._detaching_handles[link._remote_handle] = link._handle

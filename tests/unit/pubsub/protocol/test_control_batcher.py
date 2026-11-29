@@ -18,6 +18,15 @@ class _FakeProtocolClient:
         self.modify_ack_deadline = AsyncMock()
 
 
+def _hold_batch_in_flight(batcher: PubsubControlBatcher) -> None:
+    """Act as if a flushed batch were in flight, so new operations stay queued.
+
+    With nothing in flight, an urgent operation flushes on the next loop cycle; while
+    a batch is in flight, operations wait for it or for the flush interval.
+    """
+    batcher._in_flight = 1
+
+
 @pytest.fixture
 def client() -> _FakeProtocolClient:
     return _FakeProtocolClient()
@@ -140,6 +149,7 @@ async def test_cancelling_caller_of_full_ack_batch_does_not_abandon_other_awaite
     client.acknowledge.side_effect = acknowledge
     batcher = PubsubControlBatcher(client, flush_interval=10, max_batch_ids=2)
     await batcher.start()
+    _hold_batch_in_flight(batcher)
 
     first = asyncio.create_task(batcher.add_ack("sub1", "ack1"))
     await asyncio.sleep(0)
@@ -265,6 +275,7 @@ async def test_cancelling_caller_of_full_modify_batch_does_not_abandon_other_awa
     client.modify_ack_deadline.side_effect = modify
     batcher = PubsubControlBatcher(client, flush_interval=10, max_batch_ids=2)
     await batcher.start()
+    _hold_batch_in_flight(batcher)
 
     first = asyncio.create_task(batcher.add_modify_deadline("sub1", "ack1", 60))
     await asyncio.sleep(0)
@@ -399,6 +410,7 @@ async def test_cancelling_caller_withdraws_pending_modify_operation(
 ) -> None:
     batcher = PubsubControlBatcher(client, flush_interval=100, max_batch_ids=100)
     await batcher.start()
+    _hold_batch_in_flight(batcher)
 
     task = asyncio.create_task(batcher.add_modify_deadline("sub1", "ack1", 60))
     await asyncio.sleep(0)
@@ -416,6 +428,7 @@ async def test_cancelling_low_level_ack_withdraws_unflushed_operation(
 ) -> None:
     batcher = PubsubControlBatcher(client, flush_interval=100)
     await batcher.start()
+    _hold_batch_in_flight(batcher)
     ack = asyncio.create_task(batcher.add_ack("sub1", "cancelled"))
     await asyncio.sleep(0)
     ack.cancel()
@@ -467,6 +480,7 @@ async def test_cancelling_caller_withdraws_only_its_operation_from_a_later_batch
 ) -> None:
     batcher = PubsubControlBatcher(client, flush_interval=100, max_batch_ids=100)
     await batcher.start()
+    _hold_batch_in_flight(batcher)
 
     def add(subscription: str, ack_id: str) -> asyncio.Task[None]:
         if operation == "ack":
@@ -522,3 +536,146 @@ async def test_executing_batch_leaves_already_resolved_operations_untouched(
     assert pending.done()
     if not pending.cancelled():
         pending.exception()
+
+
+async def test_lone_urgent_ack_flushes_without_waiting_for_the_interval(
+    client: _FakeProtocolClient,
+) -> None:
+    batcher = PubsubControlBatcher(client, flush_interval=100)
+    await batcher.start()
+
+    await asyncio.wait_for(batcher.add_ack("sub1", "ack1", urgent=True), 1)
+
+    client.acknowledge.assert_awaited_once_with("sub1", ["ack1"])
+    # An idle batcher keeps no timer armed.
+    assert batcher._flush_timer is None
+    await batcher.stop()
+
+
+async def test_operations_queued_behind_an_in_flight_batch_flush_together(
+    client: _FakeProtocolClient,
+) -> None:
+    release = asyncio.Event()
+    calls: list[list[str]] = []
+
+    async def acknowledge(_subscription: str, ack_ids: list[str]) -> None:
+        calls.append(list(ack_ids))
+        if len(calls) == 1:
+            await release.wait()
+
+    client.acknowledge.side_effect = acknowledge
+    batcher = PubsubControlBatcher(client, flush_interval=100)
+    await batcher.start()
+
+    first = asyncio.create_task(batcher.add_ack("sub1", "ack1", urgent=True))
+    while not calls:
+        await asyncio.sleep(0)
+    queued = [asyncio.create_task(batcher.add_ack("sub1", f"ack{i}", urgent=True)) for i in (2, 3)]
+    await asyncio.sleep(0)
+    assert calls == [["ack1"]]
+
+    release.set()
+    await asyncio.wait_for(asyncio.gather(first, *queued), 1)
+
+    assert calls == [["ack1"], ["ack2", "ack3"]]
+    await batcher.stop()
+
+
+async def test_slow_in_flight_batch_does_not_hold_back_later_operations(
+    client: _FakeProtocolClient,
+) -> None:
+    release = asyncio.Event()
+
+    async def acknowledge(_subscription: str, _ack_ids: list[str]) -> None:
+        await release.wait()
+
+    client.acknowledge.side_effect = acknowledge
+    batcher = PubsubControlBatcher(client, flush_interval=0.01)
+    await batcher.start()
+    stuck = asyncio.create_task(batcher.add_ack("sub1", "ack1", urgent=True))
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+
+    # A lease renewal still goes out within the flush interval.
+    await asyncio.wait_for(batcher.add_modify_deadline("sub1", "ack2", 30), 1)
+    client.modify_ack_deadline.assert_awaited_once_with("sub1", ["ack2"], 30)
+
+    release.set()
+    await stuck
+    await batcher.stop()
+
+
+async def test_flush_requested_twice_before_it_runs_sends_one_rpc(
+    client: _FakeProtocolClient,
+) -> None:
+    batcher = PubsubControlBatcher(client, flush_interval=100)
+    await batcher.start()
+    _hold_batch_in_flight(batcher)
+    ack = asyncio.create_task(batcher.add_ack("sub1", "ack1"))
+    await asyncio.sleep(0)
+
+    # The flush interval passing and an in-flight batch finishing can both ask for a flush.
+    batcher._schedule_flush()
+    batcher._schedule_flush()
+    await asyncio.wait_for(ack, 1)
+
+    client.acknowledge.assert_awaited_once_with("sub1", ["ack1"])
+    await batcher.stop()
+
+
+async def test_ack_that_is_not_urgent_waits_for_the_interval(
+    client: _FakeProtocolClient,
+) -> None:
+    batcher = PubsubControlBatcher(client, flush_interval=0.05)
+    await batcher.start()
+
+    ack = asyncio.create_task(batcher.add_ack("sub1", "ack1"))
+    await asyncio.sleep(0.01)
+    # Without flow control nothing waits on acks, so they collect into bigger batches.
+    client.acknowledge.assert_not_awaited()
+    others = [asyncio.create_task(batcher.add_ack("sub1", f"ack{i}")) for i in (2, 3)]
+
+    await asyncio.wait_for(asyncio.gather(ack, *others), 1)
+
+    client.acknowledge.assert_awaited_once_with("sub1", ["ack1", "ack2", "ack3"])
+    await batcher.stop()
+
+
+async def test_urgent_modify_flushes_at_once_and_after_in_flight_batches(
+    client: _FakeProtocolClient,
+) -> None:
+    release = asyncio.Event()
+    calls: list[tuple[list[str], int]] = []
+
+    async def modify(_subscription: str, ack_ids: list[str], seconds: int) -> None:
+        calls.append((list(ack_ids), seconds))
+        if len(calls) == 1:
+            await release.wait()
+
+    client.modify_ack_deadline.side_effect = modify
+    batcher = PubsubControlBatcher(client, flush_interval=100)
+    await batcher.start()
+
+    nack = asyncio.create_task(batcher.add_modify_deadline("sub1", "a", 0, urgent=True))
+    while not calls:
+        await asyncio.sleep(0)
+    queued = asyncio.create_task(batcher.add_modify_deadline("sub1", "b", 0, urgent=True))
+    await asyncio.sleep(0)
+    release.set()
+    await asyncio.wait_for(asyncio.gather(nack, queued), 1)
+
+    assert calls == [(["a"], 0), (["b"], 0)]
+    await batcher.stop()
+
+
+async def test_urgent_acks_of_one_loop_cycle_share_an_rpc(client: _FakeProtocolClient) -> None:
+    batcher = PubsubControlBatcher(client, flush_interval=100)
+    await batcher.start()
+
+    await asyncio.wait_for(
+        asyncio.gather(*(batcher.add_ack("sub1", f"ack{i}", urgent=True) for i in range(3))),
+        1,
+    )
+
+    client.acknowledge.assert_awaited_once_with("sub1", ["ack0", "ack1", "ack2"])
+    await batcher.stop()

@@ -33,6 +33,7 @@ class PubsubReceivedMessage:
         channel_name: str,
         server: PubsubServer,
         stream_ack_deadline_seconds: int,
+        flow_controlled: bool = False,
     ) -> None:
         self._raw_message = raw_message
         self._ack_id = ack_id
@@ -46,6 +47,8 @@ class PubsubReceivedMessage:
         self._pending_deadline: asyncio.Future[None] | None = None
         self._stream_ack_deadline_seconds = stream_ack_deadline_seconds
         self._keep_alive_interval = stream_ack_deadline_seconds / 3
+        # Under flow control Pub/Sub sends no more messages until settlements land.
+        self._urgent_settlement = flow_controlled
 
     @property
     def payload(self) -> bytes:
@@ -112,7 +115,11 @@ class PubsubReceivedMessage:
             return
         await self._settle(
             MessageAction.acked,
-            lambda: self._batcher.add_ack(self._subscription_path, self._ack_id),
+            lambda: self._batcher.add_ack(
+                self._subscription_path,
+                self._ack_id,
+                urgent=self._urgent_settlement,
+            ),
         )
 
     async def nack(self) -> None:
@@ -136,6 +143,7 @@ class PubsubReceivedMessage:
                     self._subscription_path,
                     self._ack_id,
                     seconds,
+                    urgent=self._urgent_settlement,
                 ),
             )
 

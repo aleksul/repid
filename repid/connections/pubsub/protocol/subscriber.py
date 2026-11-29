@@ -230,6 +230,8 @@ class PubsubSubscriber:
             channel_name=config.channel,
             server=self._server,
             stream_ack_deadline_seconds=self._stream_ack_deadline_seconds,
+            # The stream sets no outstanding limit for a zero or absent one.
+            flow_controlled=bool(config.concurrency.messages or config.concurrency.payload_bytes),
         )
 
     async def _process_response(

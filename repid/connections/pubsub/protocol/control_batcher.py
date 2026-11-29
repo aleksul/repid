@@ -49,10 +49,11 @@ class _Operation:
 
 
 class _AckBatch:
-    __slots__ = ("operations",)
+    __slots__ = ("operations", "urgent")
 
     def __init__(self) -> None:
         self.operations: list[_Operation] = []
+        self.urgent = False
 
     @property
     def ids(self) -> list[str]:
@@ -60,11 +61,12 @@ class _AckBatch:
 
 
 class _ModifyBatch:
-    __slots__ = ("operations", "seconds")
+    __slots__ = ("operations", "seconds", "urgent")
 
     def __init__(self, seconds: int) -> None:
         self.operations: list[_Operation] = []
         self.seconds = seconds
+        self.urgent = False
 
     @property
     def ids(self) -> list[str]:
@@ -95,31 +97,57 @@ class PubsubControlBatcher:
         self._lock = asyncio.Lock()
         self._ack_batches: dict[str, _AckBatch] = {}
         self._modify_batches: dict[tuple[str, int], _ModifyBatch] = {}
-        self._flush_task: asyncio.Task[None] | None = None
+        # Operations collect for up to the flush interval; the timer is armed only while
+        # some are queued. Urgent ones (settlements under flow control, where Pub/Sub
+        # sends no more messages until they land) flush on the next loop cycle when no
+        # flushed batch is in flight, and otherwise as soon as the in-flight ones finish,
+        # which batches them by round-trip time without waiting out the interval.
+        self._flush_timer: asyncio.TimerHandle | None = None
+        self._flush_scheduled = False
+        self._in_flight = 0
         self._batch_tasks: set[asyncio.Task[None]] = set()
         self._shutdown_event = asyncio.Event()
 
     async def start(self) -> None:
-        self._flush_task = asyncio.create_task(self._flush_loop())
+        """Accept operations; flushes are scheduled as operations arrive."""
 
     async def stop(self) -> None:
         self._shutdown_event.set()
-        if self._flush_task is not None:
-            await asyncio.shield(self._flush_task)
-            self._flush_task = None
         await self._flush()
         if self._batch_tasks:
             await asyncio.wait(self._batch_tasks)
 
-    async def _flush_loop(self) -> None:
-        while not self._shutdown_event.is_set():
-            try:
-                async with asyncio.timeout(self._flush_interval):
-                    await self._shutdown_event.wait()
-            except TimeoutError:
-                await self._flush()
+    def _arm_flush_timer(self, *, urgent: bool) -> None:
+        """Schedule a flush for the operation just queued."""
+        if self._flush_scheduled:
+            return
+        if urgent and self._in_flight == 0:
+            self._schedule_flush()
+        elif self._flush_timer is None:
+            self._flush_timer = asyncio.get_running_loop().call_later(
+                self._flush_interval,
+                self._schedule_flush,
+            )
 
-    async def add_ack(self, subscription_path: str, ack_id: str) -> None:
+    def _schedule_flush(self) -> None:
+        if self._flush_timer is not None:
+            self._flush_timer.cancel()
+            self._flush_timer = None
+        if not self._flush_scheduled:
+            self._flush_scheduled = True
+            self._track_batch_task(asyncio.create_task(self._flush()))
+
+    def _on_batch_done(self, _task: asyncio.Task[None]) -> None:
+        self._in_flight -= 1
+        if self._in_flight == 0 and self._has_urgent_batch():
+            self._schedule_flush()
+
+    def _has_urgent_batch(self) -> bool:
+        return any(batch.urgent for batch in self._ack_batches.values()) or any(
+            batch.urgent for batch in self._modify_batches.values()
+        )
+
+    async def add_ack(self, subscription_path: str, ack_id: str, *, urgent: bool = False) -> None:
         future = asyncio.get_running_loop().create_future()
         operation = _Operation(ack_id, future)
         immediate: _AckBatch | None = None
@@ -132,10 +160,13 @@ class PubsubControlBatcher:
                 batch = _AckBatch()
                 self._ack_batches[subscription_path] = batch
             batch.operations.append(operation)
+            batch.urgent = batch.urgent or urgent
 
             if len(batch.operations) >= self._max_batch_ids:
                 self._ack_batches.pop(subscription_path, None)
                 immediate = batch
+            else:
+                self._arm_flush_timer(urgent=urgent)
 
         if immediate is not None:
             self._track_batch_task(
@@ -149,6 +180,8 @@ class PubsubControlBatcher:
         subscription_path: str,
         ack_id: str,
         seconds: int,
+        *,
+        urgent: bool = False,
     ) -> None:
         future = asyncio.get_running_loop().create_future()
         operation = _Operation(ack_id, future)
@@ -163,10 +196,13 @@ class PubsubControlBatcher:
                 batch = _ModifyBatch(seconds)
                 self._modify_batches[key] = batch
             batch.operations.append(operation)
+            batch.urgent = batch.urgent or urgent
 
             if len(batch.operations) >= self._max_batch_ids:
                 self._modify_batches.pop(key, None)
                 immediate = batch
+            else:
+                self._arm_flush_timer(urgent=urgent)
 
         if immediate is not None:
             self._track_batch_task(
@@ -244,17 +280,26 @@ class PubsubControlBatcher:
 
     async def _flush(self) -> None:
         async with self._lock:
+            self._flush_scheduled = False
+            if self._flush_timer is not None:
+                self._flush_timer.cancel()
+                self._flush_timer = None
             ack_batches = self._ack_batches
             modify_batches = self._modify_batches
             self._ack_batches = {}
             self._modify_batches = {}
         # A slow RPC for one batch must not delay the next delivery's renewal.
         for path, ack_batch in ack_batches.items():
-            self._track_batch_task(asyncio.create_task(self._execute_ack_batch(path, ack_batch)))
+            self._track_flushed(asyncio.create_task(self._execute_ack_batch(path, ack_batch)))
         for (path, _), modify_batch in modify_batches.items():
-            self._track_batch_task(
+            self._track_flushed(
                 asyncio.create_task(self._execute_modify_batch(path, modify_batch)),
             )
+
+    def _track_flushed(self, task: asyncio.Task[None]) -> None:
+        self._in_flight += 1
+        self._track_batch_task(task)
+        task.add_done_callback(self._on_batch_done)
 
     async def _execute_ack_batch(self, subscription_path: str, batch: _AckBatch) -> None:
         try:

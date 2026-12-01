@@ -21,10 +21,10 @@ jobs:
         persist-credentials: false
 
     - name: Setup uv
-      uses: astral-sh/setup-uv@v10.3.3
+      uses: astral-sh/setup-uv@v10.4.0
 
     - name: Export requirements
       run: uv export --format requirements-txt --frozen --all-groups --all-extras > requirements.txt
 
     - name: Dependency Review
-      uses: actions/dependency-review-action@v5.0.0
+      uses: actions/dependency-review-action@v5.0.1

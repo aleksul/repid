@@ -16,9 +16,11 @@ from repid.connections.abc import (
     SubscriberT,
 )
 from repid.connections.sqs.constants import (
+    CONTENT_TYPE_ATTRIBUTE,
     EMPTY_PAYLOAD_ATTRIBUTE,
     EMPTY_PAYLOAD_ATTRIBUTE_VALUE,
     EMPTY_PAYLOAD_BODY_PLACEHOLDER,
+    REPLY_TO_ATTRIBUTE,
 )
 from repid.connections.sqs.subscriber import SqsSubscriber
 
@@ -222,9 +224,14 @@ class SqsServer(ServerT):
             for k, v in message.headers.items():
                 message_attributes[k] = {"DataType": "String", "StringValue": v}
         if message.content_type:
-            message_attributes["content-type"] = {
+            message_attributes[CONTENT_TYPE_ATTRIBUTE] = {
                 "DataType": "String",
                 "StringValue": message.content_type,
+            }
+        if message.reply_to:
+            message_attributes[REPLY_TO_ATTRIBUTE] = {
+                "DataType": "String",
+                "StringValue": message.reply_to,
             }
         if not body_str:
             body_str = EMPTY_PAYLOAD_BODY_PLACEHOLDER

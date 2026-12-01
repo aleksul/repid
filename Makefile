@@ -1,5 +1,7 @@
-.PHONY: .uv install rebuil-lockfile erase-coverage fast-test only-test report-coverage xml-coverage test
-.SILENT: .uv install rebuil-lockfile erase-coverage fast-test only-test report-coverage xml-coverage test
+COUNT ?= 20
+
+.PHONY: .uv install rebuil-lockfile erase-coverage fast-test stress-test only-test report-coverage xml-coverage test
+.SILENT: .uv install rebuil-lockfile erase-coverage fast-test stress-test only-test report-coverage xml-coverage test
 
 .uv:
 	uv -V || echo 'Please install uv: https://docs.astral.sh/uv/getting-started/installation/'
@@ -17,6 +19,9 @@ erase-coverage: .uv
 fast-test: .uv erase-coverage
 	uv run coverage run -m pytest tests/unit
 	uv run coverage report --omit 'repid/connections/**' --show-missing
+
+stress-test: .uv
+	uv run pytest tests/unit -q -x --count=$(COUNT)
 
 only-test: .uv
 	uv run coverage run -m pytest tests/

@@ -767,3 +767,27 @@ async def test_test_client_include_router_after_creation() -> None:
 
         with pytest.raises(ValueError, match="No actor found for channel 'default'"):
             await client.process_next()
+
+
+async def test_test_client_reply_matches_operation_by_channel() -> None:
+    app = Repid()
+    router = Router()
+
+    @router.actor
+    async def replier_actor(message: Message) -> None:
+        await message.reply(payload=b"reply_payload", channel="default")
+
+    app.include_router(router)
+    app.messages.register_operation(operation_id="unrelated", channel="elsewhere")
+    app.messages.register_operation(operation_id="replier_actor", channel="default")
+
+    async with TestClient(app) as client:
+        await client.send_message(
+            operation_id="replier_actor",
+            payload=b"{}",
+            headers={"topic": "replier_actor"},
+        )
+
+        sent = client.get_sent_messages(channel="default")
+        assert len(sent) == 2
+        assert sent[1].operation_id == "replier_actor"

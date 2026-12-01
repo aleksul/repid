@@ -767,7 +767,11 @@ async def test_pause_cancels_live_pull_and_resume_reopens_stream(buffered_respon
         await sub.pause()
         assert first.cancelled.is_set()
         await message.ack()
-        batcher.add_ack.assert_awaited_once_with("projects/p/subscriptions/s", "first")
+        batcher.add_ack.assert_awaited_once_with(
+            "projects/p/subscriptions/s",
+            "first",
+            urgent=False,
+        )
         await asyncio.sleep(0)
         assert not reopened.is_set()
         assert delivered.empty()
@@ -781,6 +785,7 @@ async def test_pause_cancels_live_pull_and_resume_reopens_stream(buffered_respon
                 "projects/p/subscriptions/s",
                 "buffered",
                 1,
+                urgent=False,
             )
     finally:
         await sub.close()
@@ -805,3 +810,26 @@ async def test_pause_during_credentials_refresh_skips_opening_pull() -> None:
         release.set()
         await asyncio.wait_for(starting, 1)
     cast(MagicMock, sub._channel.stream_stream).assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("concurrency", "urgent"),
+    [
+        pytest.param(Concurrency(messages=10), True, id="message_limit"),
+        pytest.param(Concurrency(payload_bytes=1024), True, id="byte_limit"),
+        pytest.param(Concurrency(), False, id="unlimited"),
+    ],
+)
+def test_received_messages_settle_urgently_only_under_flow_control(
+    concurrency: Concurrency,
+    urgent: bool,
+) -> None:
+    sub = _make_subscriber(server=MagicMock(spec=PubsubServer))
+    # The stream's outstanding limits come from the channel's concurrency.
+    config = _make_config(concurrency=concurrency)
+    received = ReceivedMessage(message=PubsubMessage(data=b"x"), ack_id="a", delivery_attempt=1)
+
+    result = sub._create_received_message(received, config)
+
+    assert result is not None
+    assert result._urgent_settlement is urgent

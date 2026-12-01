@@ -32,7 +32,9 @@ from repid.connections.amqp._uamqp.performatives import (
     TransferFrame,
 )
 
+from ._locks import BargingLock
 from .states import LinkState, LinkStateMachine
+from .transport import TransportError
 
 if TYPE_CHECKING:
     from .session import Session
@@ -235,6 +237,15 @@ class Link(ABC):
             "link.detach.received",
             extra={"link": self._name, "session": self._session.channel},
         )
+        if _detach.error is not None:
+            logger.warning(
+                "link.detach.error",
+                extra={
+                    "link": self._name,
+                    "condition": _detach.error.condition,
+                    "description": _detach.error.description,
+                },
+            )
 
         with contextlib.suppress(ValueError):
             await self._state_machine.transition("recv_detach")
@@ -245,7 +256,8 @@ class Link(ABC):
                 await self._state_machine.transition("send_detach")
                 await self._session.connection.send_performative(
                     self._session.channel,
-                    DetachFrame(handle=self._handle, closed=True),
+                    # Part 2 §2.6.5: answer a suspending detach without closing the link.
+                    DetachFrame(handle=self._handle, closed=bool(_detach.closed)),
                 )
 
         self._session._remove_link(self)  # pyrefly: ignore[bad-argument-type]
@@ -282,7 +294,9 @@ class SenderLink(Link):
         self._delivery_count = 0
         self._link_credit = 0
         self._available = 0
-        self._send_lock = asyncio.Lock()
+        self._pending_sends = 0
+        self._drain = False
+        self._send_lock = BargingLock()
         self._unsettled: dict[int, asyncio.Future[DeliveryState | None]] = {}
 
         # Flow control wait event
@@ -349,6 +363,41 @@ class SenderLink(Link):
         if not self.is_usable:
             raise LinkError("Link is not usable")
 
+        self._pending_sends += 1
+        try:
+            await self._send(
+                payload,
+                headers,
+                message_header=message_header,
+                message_properties=message_properties,
+                delivery_annotations=delivery_annotations,
+                message_annotations=message_annotations,
+                footer=footer,
+                settled=settled,
+                _timeout=_timeout,
+            )
+        finally:
+            self._pending_sends -= 1
+            if self._drain and self._pending_sends == 0 and self.is_usable:
+                try:
+                    await self._complete_drain()
+                except (TransportError, OSError):
+                    # The send's own outcome stands: failing here must not trigger a resend.
+                    logger.warning("sender_link.drain.reply_failed", exc_info=True)
+
+    async def _send(
+        self,
+        payload: bytes,
+        headers: dict[str, Any] | None,
+        *,
+        message_header: Header | None,
+        message_properties: Properties | None,
+        delivery_annotations: dict[str, Any] | None,
+        message_annotations: dict[str, Any] | None,
+        footer: dict[str, Any] | None,
+        settled: bool,
+        _timeout: float,
+    ) -> None:
         settlement_future: asyncio.Future[DeliveryState | None] | None = None
         async with self._send_lock:
             await self._wait_for_credit(_timeout)
@@ -496,6 +545,36 @@ class SenderLink(Link):
             else:
                 self._credit_available.clear()
 
+        self._drain = bool(flow.drain)
+        if self._drain and self._pending_sends == 0:
+            # Part 2 §2.6.7: with nothing to send, spend the remaining credit and report back.
+            await self._complete_drain()
+        elif flow.echo:
+            await self._send_flow_state()
+
+    async def _complete_drain(self) -> None:
+        self._delivery_count = (self._delivery_count + self._link_credit) & 0xFFFFFFFF
+        self._link_credit = 0
+        self._credit_available.clear()
+        await self._send_flow_state()
+
+    async def _send_flow_state(self) -> None:
+        """Send this sender's link flow state (Part 2 §2.7.4)."""
+        await self._session.connection.send_performative(
+            self._session.channel,
+            FlowFrame(
+                next_incoming_id=self._session._next_incoming_id,
+                incoming_window=self._session._incoming_window,
+                next_outgoing_id=self._session._next_outgoing_id,
+                outgoing_window=self._session._outgoing_window,
+                handle=self._handle,
+                delivery_count=self._delivery_count,
+                link_credit=self._link_credit,
+                available=0,
+                drain=self._drain,
+            ),
+        )
+
     async def _handle_disposition(self, disposition: DispositionFrame) -> None:
         last = disposition.last if disposition.last is not None else disposition.first
         for delivery_id in range(disposition.first, last + 1):
@@ -528,8 +607,11 @@ class ReceiverLink(Link):
         handle: int,
         callback: _ReceiverCallback,
         prefetch: int = 100,
+        credit_batch: int = 1,
     ) -> None:
         super().__init__(session, name, address, handle, role=True)
+        if credit_batch < 1:
+            raise ValueError("credit_batch must be at least 1")
 
         self._callback = callback
 
@@ -537,6 +619,12 @@ class ReceiverLink(Link):
         self._delivery_count = 0
         self._link_credit = prefetch
         self._prefetch = prefetch
+        # Restored credit not yet advertised. A FLOW carries absolute credit, so restored
+        # credit may be advertised `credit_batch` deliveries at a time rather than one FLOW
+        # per settled delivery. Credit held back is credit the sender cannot use, so only
+        # credit beyond what keeps the consumer busy should be batched.
+        self._credit_batch = credit_batch
+        self._unadvertised_credit = 0
         self._closing = False
 
         # Multi-frame transfer handling
@@ -611,6 +699,7 @@ class ReceiverLink(Link):
 
     async def _send_flow(self) -> None:
         """Send FLOW frame to grant credit."""
+        self._unadvertised_credit = 0
         flow_frame = FlowFrame(
             next_incoming_id=self._session._next_incoming_id,
             incoming_window=self._session._incoming_window,
@@ -765,7 +854,12 @@ class ReceiverLink(Link):
 
             if self._link_credit < self._prefetch:
                 self._link_credit += 1
-                if self.is_attached and not self._closing:
+                self._unadvertised_credit += 1
+                if (
+                    self.is_attached
+                    and not self._closing
+                    and self._unadvertised_credit >= self._credit_batch
+                ):
                     await self._send_flow()
 
     async def set_credit(self, credit: int) -> None:

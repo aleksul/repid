@@ -68,3 +68,7 @@ async def test_metrics_collector_state_changed_invalid_state() -> None:
         EventData(ConnectionEvent.STATE_CHANGED).with_details(state="not-a-state"),
     )
     assert collector.metrics.connection_state == ConnectionState.START
+
+
+def test_metrics_uptime_is_zero_before_connecting() -> None:
+    assert MetricsCollector().metrics.to_dict()["uptime_seconds"] == 0.0

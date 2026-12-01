@@ -21,7 +21,9 @@ tests = [
   "pytest-asyncio>=1.4.1",
   "pytest-timeout>=2.4.0",
   "coverage[toml]>=7.16.2",
-  "httpx2>=2.13.0"
+  "httpx2>=2.13.0",
+  "pytest-randomly>=5.1.0",
+  "pytest-repeat>=0.9.4"
 ]
 
 [project]
@@ -78,6 +80,7 @@ exclude_lines = [
 fail_under = 100
 
 [tool.coverage.run]
+branch = true
 omit = ["repid/connections/rabbitmq/protocols.py", "repid/connections/kafka/protocols.py"]
 source = ["repid"]
 

@@ -160,7 +160,7 @@ class AsyncAPIComponents:
             description = docs.description
 
         if not url:
-            return None  # pragma: no cover
+            return None
 
         component_name = self._external_docs_lookup.get(url)
         if component_name is None:
@@ -283,8 +283,7 @@ class DataExtractor:
         if input_schema.payload_schema is not None:
             msg["payload"] = input_schema.payload_schema
             self.components.extract_definitions(msg["payload"])
-        if input_schema.content_type is not None:
-            msg["contentType"] = input_schema.content_type
+        msg["contentType"] = input_schema.content_type
         if input_schema.headers_schema is not None:
             msg["headers"] = input_schema.headers_schema
             self.components.extract_definitions(msg["headers"])
@@ -456,12 +455,8 @@ class AsyncAPIGenerator:
             docs = ExternalDocs(url=self.external_docs.url)
             if self.external_docs.description is not None:
                 docs["description"] = self.external_docs.description
-            if self.external_docs.url:
-                ext_doc = components.add_external_docs(docs)
-                if ext_doc:
-                    info["externalDocs"] = ext_doc
-            else:
-                info["externalDocs"] = docs
+            # Docs without a URL can't be shared as a component, so they are inlined.
+            info["externalDocs"] = components.add_external_docs(docs) or docs
         return info
 
     def _generate_servers(
@@ -510,22 +505,20 @@ class AsyncAPIGenerator:
             for ch in router.channels:
                 channel_obj: Channel = {}
                 extractor.extract_common(ch, channel_obj)
-                if isinstance(ch, ChannelDataModel):
-                    bindings = self._process_channel_bindings(
-                        ch.bindings,
-                        ch.address,
-                        components,
-                    )
-                    if bindings:
-                        channel_obj["bindings"] = bindings
+                bindings = self._process_channel_bindings(
+                    ch.bindings,
+                    ch.address,
+                    components,
+                )
+                if bindings:
+                    channel_obj["bindings"] = bindings
 
-                messages_map = self._channel_messages_for_address(
+                # Router channels come from actors, so each one has at least one message.
+                channel_obj["messages"] = self._channel_messages_for_address(
                     ch.address,
                     actors_by_channel,
                     message_keys,
                 )
-                if messages_map:
-                    channel_obj["messages"] = messages_map
 
                 channels[ch.address] = channel_obj
 

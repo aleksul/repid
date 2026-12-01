@@ -462,3 +462,16 @@ def test_circuit_open_error_message() -> None:
     err = resilience.CircuitOpenError(10, ValueError("down"))
     assert isinstance(err, resilience.ReconnectionExhaustedError)
     assert str(err) == "Circuit breaker is open after 10 consecutive failures. Last error: down"
+
+
+async def test_cancelled_call_with_closed_breaker_stays_closed() -> None:
+    state = _breaker()
+    call = asyncio.create_task(resilience.with_retry(state, asyncio.Event().wait))
+    await asyncio.sleep(0)
+
+    call.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await call
+
+    assert state.should_retry()
+    assert await resilience.with_retry(state, AsyncMock(return_value="ok")) == "ok"

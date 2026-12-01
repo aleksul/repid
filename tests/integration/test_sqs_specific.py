@@ -458,10 +458,10 @@ async def test_sqs_message_nack_without_dlq(sqs_connection: ServerT) -> None:
     server = cast(SqsServer, sqs_connection)
     async with server.connection():
         q4_url = await server._get_queue_url("default")
-        server._dlq_queue_strategy = None
         msg_dict4 = {"MessageId": "4", "ReceiptHandle": "r4", "Body": "eQ=="}
         msg4 = SqsReceivedMessage(server, "default", q4_url, msg_dict4)
-        await msg4.nack()
+        with patch.object(server, "_dlq_queue_strategy", None):
+            await msg4.nack()
 
 
 async def test_sqs_subscriber_active_state(sqs_connection: ServerT) -> None:

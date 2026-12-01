@@ -185,9 +185,13 @@ def test_redis_parse_message_fields() -> None:
     assert ct == content_type
     assert reply_to == "reply-chan"
 
-    fields_str: dict[bytes | str, bytes | str] = {b"payload": "str_payload"}
-    p, _, _, _ = _parse_message_fields(fields_str)
+    fields_str: dict[bytes | str, bytes | str] = {
+        b"payload": "str_payload",
+        b"headers": json.dumps(headers),
+    }
+    p, h, _, _ = _parse_message_fields(fields_str)
     assert p == b"str_payload"
+    assert h == headers
 
     p, h, ct, reply_to = _parse_message_fields({})
     assert p == b""
@@ -2881,3 +2885,44 @@ async def test_due_reclaim_gets_next_slot_ahead_of_fresh_reads(pause: bool) -> N
     finally:
         release.set()
         await subscriber.close()
+
+
+async def test_redis_reclaim_waiting_for_room_stops_on_close() -> None:
+    client = _redis_client_mock()
+    cfg = ChannelConfig(stream="stream", group="group", dlq=None)
+    subscriber = RedisSubscriber(
+        redis_client=client,
+        channels={"chan": cfg},
+        intake=idle_intake(["chan"]),
+        consumer_name="consumer",
+        server=MagicMock(),
+        claim_interval=3600,
+        block_ms=0,
+    )
+    await subscriber.pause()
+    reclaim = asyncio.create_task(subscriber._reclaim_when_available(cfg, "chan"))
+    await asyncio.sleep(0)
+
+    await subscriber.close()
+    await asyncio.wait_for(reclaim, 1)
+
+    client.xautoclaim.assert_not_called()
+    assert "chan" not in subscriber._reclaim_due
+
+
+@patch.object(message_broker, "Redis")
+async def test_redis_disconnect_closes_untracked_subscriber(mock_redis_cls: MagicMock) -> None:
+    mock_client = AsyncMock()
+    mock_redis_cls.from_url.return_value = mock_client
+    mock_client.xreadgroup.side_effect = _pending_future
+
+    server = RedisServer("redis://localhost")
+    await server.connect()
+    sub = await server.subscribe(intake=idle_intake(["chan"]))
+
+    # Disconnect stops tracking subscribers before closing them.
+    await server.disconnect()
+    await asyncio.sleep(0)
+
+    assert sub.task.done()
+    assert server._active_subscribers == []

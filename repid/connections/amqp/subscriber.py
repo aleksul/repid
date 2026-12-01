@@ -78,6 +78,7 @@ class AmqpSubscriber:
         naming_strategy: Callable[[str], str],
         publish_fn: _ReplyPublisher,
         prefetch_by_queue: Mapping[str, int],
+        credit_batch_by_queue: Mapping[str, int] | None = None,
     ) -> AmqpSubscriber:
         subscriber = cls(managed_session)
         receiver_pool = managed_session.receiver_pool
@@ -100,6 +101,7 @@ class AmqpSubscriber:
                     f"receiver-{queue}",
                     prefetch=prefetch_by_queue[queue],
                     subscription_key=key,
+                    credit_batch=(credit_batch_by_queue or {}).get(queue, 1),
                 )
                 subscriber._subscription_keys.append(key)
         except BaseException:

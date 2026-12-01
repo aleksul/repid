@@ -24,7 +24,7 @@ if TYPE_CHECKING:
     from repid.data.actor import ActorFunctionT
     from repid.dependencies._utils import DependencyT
 
-if is_installed("pydantic"):
+if is_installed("pydantic"):  # pragma: no branch
     from pydantic import BaseModel, Field, create_model
     from pydantic.fields import FieldInfo
 
@@ -154,7 +154,7 @@ class BasicConverter:
                 self.kwargs[p.name] = p.default
             elif p.kind == inspect.Parameter.VAR_POSITIONAL:
                 self.all_args = True
-            elif p.kind == inspect.Parameter.VAR_KEYWORD:
+            else:  # VAR_KEYWORD, the only kind left
                 self.all_kwargs = True
         self.headers_id_to_name = self._build_headers_id_to_name_mapping(
             signature,
@@ -293,15 +293,15 @@ class PydanticConverter:
                 continue
             if p.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD):
                 raise ValueError("*args and **kwargs are unsupported")
-            if p.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY):
-                if (dep := get_dependency(p.annotation)) is not None:
-                    dependency_kwargs[p.name] = dep
-                elif get_full_payload_marker(p.annotation) is not None:
-                    if root_arg is not None:
-                        raise ValueError("Only one FullPayload() marker is allowed per actor.")
-                    root_arg = (p.name, get_args(p.annotation)[0])
-                else:
-                    kwargs.append(p.name)
+            # Only POSITIONAL_OR_KEYWORD and KEYWORD_ONLY parameters remain.
+            if (dep := get_dependency(p.annotation)) is not None:
+                dependency_kwargs[p.name] = dep
+            elif get_full_payload_marker(p.annotation) is not None:
+                if root_arg is not None:
+                    raise ValueError("Only one FullPayload() marker is allowed per actor.")
+                root_arg = (p.name, get_args(p.annotation)[0])
+            else:
+                kwargs.append(p.name)
         return args, kwargs, dependency_kwargs, root_arg
 
     @staticmethod

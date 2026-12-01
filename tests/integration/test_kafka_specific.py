@@ -303,7 +303,8 @@ async def test_kafka_subscriber_callback_exception(
     kafka_repid: Repid,
     kafka_connection: ServerT,
 ) -> None:
-    channel_name = "test_nack_channel"
+    # Its record is never committed, so it must not share a topic with other tests.
+    channel_name = "test_callback_exception_channel"
 
     async with kafka_repid.servers.default.connection():
         await kafka_connection.publish(
@@ -319,14 +320,14 @@ async def test_kafka_subscriber_callback_exception(
             event.set()
             raise Exception("Test exception in callback")
 
-        subscriber = await kafka_connection.subscribe(
-            intake=callback_intake({channel_name: on_message}, Concurrency(messages=1)),
-        )
+        intake = callback_intake({channel_name: on_message}, Concurrency(messages=1))
+        subscriber = await kafka_connection.subscribe(intake=intake)
 
         await asyncio.wait_for(event.wait(), timeout=10.0)
-        # Give it a moment to process the exception and release semaphore
-        await asyncio.sleep(0.5)
+        await intake.join()
         await subscriber.close()
+
+        assert [str(error) for error in intake.errors] == ["Test exception in callback"]
 
 
 async def test_kafka_subscriber_close_exception_and_cancellation(

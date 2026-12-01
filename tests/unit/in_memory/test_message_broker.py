@@ -15,6 +15,7 @@ from repid.connections.in_memory.message_broker import (
 )
 from repid.connections.in_memory.utils import DummyQueue
 from tests.intake import MessageHandler, callback_intake
+from tests.waiting import wait_until
 
 
 async def test_in_memory_subscriber_acks_duplicate_ids_after_header_mutation() -> None:
@@ -239,9 +240,7 @@ async def test_server_subscribe_and_consume() -> None:
 
     await server.publish(channel="chan1", message=InMemorySentMessage(payload=b"1"))
 
-    # allow tasks to run
-    for _ in range(10):
-        await asyncio.sleep(0.01)
+    await wait_until(lambda: received_msgs)
 
     assert len(received_msgs) == 1
     assert received_msgs[0].payload == b"1"
@@ -263,24 +262,15 @@ async def test_failed_delivery_frees_capacity_for_the_next(ack_first: bool) -> N
         error_event.set()
         raise RuntimeError("boom")
 
-    subscriber = cast(
-        InMemorySubscriber,
-        await server.subscribe(
-            intake=callback_intake(
-                {
-                    "chan1": cast(
-                        MessageHandler,
-                        failing_callback,
-                    ),
-                },
-                Concurrency(messages=1),
-            ),
-        ),
+    intake = callback_intake(
+        {"chan1": cast(MessageHandler, failing_callback)},
+        Concurrency(messages=1),
     )
+    subscriber = cast(InMemorySubscriber, await server.subscribe(intake=intake))
 
     await server.publish(channel="chan1", message=InMemorySentMessage(payload=b"1"))
     await asyncio.wait_for(error_event.wait(), timeout=1.0)
-    await asyncio.sleep(0.05)  # Let the finally block complete
+    await intake.join()
 
     error_event.clear()
     await server.publish(channel="chan1", message=InMemorySentMessage(payload=b"2"))

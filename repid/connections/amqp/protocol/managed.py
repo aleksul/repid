@@ -223,7 +223,10 @@ class SenderPool:
             max_retries: Maximum retry attempts
             **kwargs: Additional arguments passed to link.send()
         """
-        for attempt in range(max_retries):
+        if max_retries < 1:
+            raise ValueError("max_retries must be at least 1.")
+        # Every attempt returns or raises, so the loop never runs out.
+        for attempt in range(max_retries):  # pragma: no branch
             try:
                 link = await self.get(address, name)
                 await link.send(payload, headers=headers, **kwargs)
@@ -293,6 +296,7 @@ class ReceiverPool:
         self._managed_session = managed_session
         self._links: dict[str, ReceiverLink] = {}
         self._subscriptions: dict[str, tuple[str, _ReceiverCallback, str, int]] = {}
+        self._credit_batches: dict[str, int] = {}
         self._link_counter = 0
         self._lock = asyncio.Lock()
         self._stop_event = asyncio.Event()
@@ -311,6 +315,7 @@ class ReceiverPool:
         prefetch: int = 100,
         *,
         subscription_key: str | None = None,
+        credit_batch: int = 1,
     ) -> ReceiverLink:
         """
         Subscribe to messages from the given address.
@@ -323,6 +328,7 @@ class ReceiverPool:
                 Set to the concurrency limit to apply protocol-level back-pressure.
             subscription_key: Stable identifier for unsubscribing a link independently
                 of other links at the same address. Defaults to the address.
+            credit_batch: Settled deliveries whose credit is restored with one FLOW.
 
         Returns:
             A ReceiverLink for the subscription
@@ -334,8 +340,16 @@ class ReceiverPool:
             self._link_counter += 1
             base_name = name or f"receiver-{address}"
             link_name = f"{base_name}-{self._link_counter}"
-            link = await self._create_link(key, address, callback, link_name, prefetch)
+            link = await self._create_link(
+                key,
+                address,
+                callback,
+                link_name,
+                prefetch,
+                credit_batch=credit_batch,
+            )
             self._subscriptions[key] = (address, callback, base_name, prefetch)
+            self._credit_batches[key] = credit_batch
             return link
 
     async def _create_link(
@@ -345,10 +359,18 @@ class ReceiverPool:
         callback: _ReceiverCallback,
         name: str,
         prefetch: int = 100,
+        *,
+        credit_batch: int = 1,
     ) -> ReceiverLink:
         """Create a new receiver link."""
         session = await self._managed_session.get_session()
-        link = await session.create_receiver(address, callback, name, prefetch=prefetch)
+        link = await session.create_receiver(
+            address,
+            callback,
+            name,
+            prefetch=prefetch,
+            credit_batch=credit_batch,
+        )
         self._links[key] = link
         return link
 
@@ -371,7 +393,14 @@ class ReceiverPool:
                 try:
                     self._link_counter += 1
                     link_name = f"{base_name}-{self._link_counter}"
-                    await self._create_link(key, address, callback, link_name, prefetch)
+                    await self._create_link(
+                        key,
+                        address,
+                        callback,
+                        link_name,
+                        prefetch,
+                        credit_batch=self._credit_batches.get(key, 1),
+                    )
                     logger.debug("receiver_pool.resubscribed", extra={"address": address})
                 except Exception:
                     logger.exception("receiver_pool.resubscribe.error", extra={"address": address})
@@ -384,6 +413,7 @@ class ReceiverPool:
         """Unsubscribe using the subscription key (the address by default)."""
         async with self._lock:
             self._subscriptions.pop(address, None)
+            self._credit_batches.pop(address, None)
             if (link := self._links.pop(address, None)) is not None:
                 with contextlib.suppress(Exception):
                     await link.detach()
@@ -403,3 +433,4 @@ class ReceiverPool:
 
             self._links.clear()
             self._subscriptions.clear()
+            self._credit_batches.clear()

@@ -20,8 +20,14 @@ WIRE_TYPE_LENGTH_DELIMITED = 2
 WIRE_TYPE_FIXED32 = 5
 
 
+# Tags and most lengths fit one byte.
+_ONE_BYTE_VARINTS = tuple(bytes((value,)) for value in range(0x80))
+
+
 def _encode_varint(value: int) -> bytes:
     """Encode an integer as a varint."""
+    if 0 <= value < 0x80:  # noqa: PLR2004
+        return _ONE_BYTE_VARINTS[value]
     if value < 0:
         # Handle negative numbers as unsigned 64-bit
         value = value & 0xFFFFFFFFFFFFFFFF
@@ -35,6 +41,9 @@ def _encode_varint(value: int) -> bytes:
 
 def _decode_varint(data: bytes, pos: int) -> tuple[int, int]:
     """Decode a varint from bytes, returning (value, new_position)."""
+    if pos < len(data) and data[pos] < 0x80:  # noqa: PLR2004
+        # Tags and most lengths fit one byte.
+        return data[pos], pos + 1
     result = 0
     shift = 0
     while True:

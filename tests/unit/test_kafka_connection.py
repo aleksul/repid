@@ -15,6 +15,7 @@ from repid.connections.kafka import message_broker
 from repid.connections.kafka.message import KafkaReceivedMessage
 from repid.connections.kafka.message_broker import KafkaServer
 from repid.connections.kafka.subscriber import KafkaSubscriber, _PartitionDeliveryState
+from repid.data import MessageData
 from tests.intake import callback_intake
 
 _Disposition = Callable[[KafkaReceivedMessage], Coroutine[object, None, None]]
@@ -925,3 +926,119 @@ async def test_kafka_poll_size_follows_open_topics(
             intake.charge(topic, 0)
     subscriber = KafkaSubscriber(MagicMock(), MagicMock(), intake)
     assert subscriber._fetch_size() == expected
+
+
+async def test_kafka_start_without_channels_skips_subscription() -> None:
+    async def getmany(**_: object) -> dict[TopicPartition, list[MagicMock]]:
+        await asyncio.Future()
+        return {}
+
+    consumer = MagicMock(
+        start=AsyncMock(),
+        stop=AsyncMock(),
+        getmany=AsyncMock(side_effect=getmany),
+        assignment=Mock(return_value=set()),
+        paused=Mock(return_value=set()),
+    )
+    subscriber = KafkaSubscriber(MagicMock(), consumer, callback_intake({}))
+
+    await subscriber.start()
+    await subscriber.close()
+
+    consumer.subscribe.assert_not_called()
+    consumer.start.assert_awaited_once()
+
+
+async def test_kafka_revoking_an_untracked_partition_is_a_noop() -> None:
+    consumer = MagicMock(stop=AsyncMock())
+    subscriber = KafkaSubscriber(MagicMock(), consumer, callback_intake({}))
+    tracked = TopicPartition("topic", 0)
+    state = _PartitionDeliveryState(offsets={1: False})
+    subscriber._partitions[tracked] = state
+
+    subscriber.on_partitions_revoked({TopicPartition("topic", 1)})
+
+    assert subscriber._partitions == {tracked: state}
+    assert state.owned
+    await subscriber.close()
+
+
+async def test_kafka_failed_settlement_of_completed_offset_is_not_abandoned() -> None:
+    consumer = MagicMock(stop=AsyncMock())
+    subscriber = KafkaSubscriber(MagicMock(), consumer, callback_intake({}))
+    tp = TopicPartition("topic", 0)
+    state = _PartitionDeliveryState()
+    subscriber._track_offsets(state, [10])
+    record = MagicMock(topic="topic", partition=0, offset=10, value=b"job", headers=None)
+    message = subscriber._make_message(record, tp, state)
+
+    state.offsets[10] = True
+    assert message._on_settlement_failed is not None
+    message._on_settlement_failed()
+
+    assert state.abandoned == set()
+    await subscriber.close()
+
+
+async def test_kafka_cancelled_settlement_has_no_error_to_retrieve() -> None:
+    async def settle() -> None:
+        await asyncio.Future()
+
+    task = asyncio.create_task(settle())
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    KafkaReceivedMessage._retrieve_settlement_error(task)
+
+
+async def _kafka_wire_headers(message: MessageData) -> list[tuple[str, bytes]]:
+    server = KafkaServer("localhost:9092")
+    producer = MagicMock(send_and_wait=AsyncMock())
+    server._producer = producer
+    await server.publish(channel="topic", message=message)
+    headers: list[tuple[str, bytes]] = producer.send_and_wait.await_args.kwargs["headers"]
+    return headers
+
+
+def _kafka_received(server: KafkaServer, headers: list[tuple[str, bytes]]) -> KafkaReceivedMessage:
+    record = MagicMock(topic="topic", partition=0, offset=0, value=b"job", headers=headers)
+    return KafkaReceivedMessage(server, record, AsyncMock(), is_owned=lambda: True)
+
+
+async def test_kafka_publish_round_trips_reply_to_and_content_type() -> None:
+    headers = await _kafka_wire_headers(
+        MessageData(
+            payload=b"job",
+            headers={"x-trace": "1"},
+            content_type="text/plain",
+            reply_to="replies",
+        ),
+    )
+
+    message = _kafka_received(KafkaServer("localhost:9092"), headers)
+
+    assert (message.headers, message.content_type, message.reply_to) == (
+        {"x-trace": "1"},
+        "text/plain",
+        "replies",
+    )
+
+
+async def test_kafka_reject_republish_keeps_reply_to_and_content_type() -> None:
+    server = KafkaServer("localhost:9092")
+    producer = MagicMock(send_and_wait=AsyncMock())
+    server._producer = producer
+    message = _kafka_received(
+        server,
+        [("x-trace", b"1"), ("content-type", b"text/plain"), ("reply-to", b"replies")],
+    )
+
+    await message.reject()
+
+    republished = _kafka_received(server, producer.send_and_wait.await_args.kwargs["headers"])
+    assert (republished.headers, republished.content_type, republished.reply_to) == (
+        {"x-trace": "1"},
+        "text/plain",
+        "replies",
+    )

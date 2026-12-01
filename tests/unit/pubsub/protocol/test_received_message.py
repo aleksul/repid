@@ -47,7 +47,7 @@ def _batcher(m: received_message.PubsubReceivedMessage) -> _FakeBatcher:
 
 def test_basic_properties(msg: received_message.PubsubReceivedMessage) -> None:
     assert msg.payload == b"data"
-    assert msg.headers == {"key": "val", "content_type": "json"}
+    assert msg.headers == {"key": "val"}
     assert msg.content_type == "json"
     assert msg.reply_to is None
     assert msg.channel == "chan1"
@@ -62,7 +62,7 @@ async def test_ack_allows_keep_alive_but_blocks_other_settlements(
     ack_started = asyncio.Event()
     release_ack = asyncio.Event()
 
-    async def block_ack(*_: str) -> None:
+    async def block_ack(*_: str, **__: bool) -> None:
         ack_started.set()
         await release_ack.wait()
 
@@ -79,7 +79,7 @@ async def test_ack_allows_keep_alive_but_blocks_other_settlements(
     await ack_task
 
     assert msg.action is MessageAction.acked
-    _batcher(msg).add_ack.assert_awaited_once_with("sub1", "ack1")
+    _batcher(msg).add_ack.assert_awaited_once_with("sub1", "ack1", urgent=False)
     _batcher(msg).add_modify_deadline.assert_awaited_once_with("sub1", "ack1", 300)
 
 
@@ -116,7 +116,7 @@ async def test_cancelled_settlement_waits_for_broker_and_blocks_retry(
     ack_started = asyncio.Event()
     release_ack = asyncio.Event()
 
-    async def block_ack(*_: str) -> None:
+    async def block_ack(*_: str, **__: bool) -> None:
         ack_started.set()
         await release_ack.wait()
 
@@ -128,7 +128,7 @@ async def test_cancelled_settlement_waits_for_broker_and_blocks_retry(
     assert not task.done()
     assert msg.action is MessageAction.acked
     await msg.ack()
-    _batcher(msg).add_ack.assert_awaited_once_with("sub1", "ack1")
+    _batcher(msg).add_ack.assert_awaited_once_with("sub1", "ack1", urgent=False)
     release_ack.set()
     with pytest.raises(asyncio.CancelledError):
         await task
@@ -215,7 +215,7 @@ async def test_ack_calls_batcher_add_ack(msg: received_message.PubsubReceivedMes
 
     assert msg.is_acted_on
     assert msg.action == MessageAction.acked
-    _batcher(msg).add_ack.assert_awaited_once_with("sub1", "ack1")
+    _batcher(msg).add_ack.assert_awaited_once_with("sub1", "ack1", urgent=False)
 
 
 async def test_second_ack_is_noop(msg: received_message.PubsubReceivedMessage) -> None:
@@ -233,7 +233,7 @@ async def test_nack_calls_batcher_add_modify_with_zero(
     await msg.nack()
 
     assert msg.is_acted_on
-    _batcher(msg).add_modify_deadline.assert_awaited_once_with("sub1", "ack1", 0)
+    _batcher(msg).add_modify_deadline.assert_awaited_once_with("sub1", "ack1", 0, urgent=False)
 
 
 async def test_reject_calls_batcher_add_modify_with_one(
@@ -242,7 +242,7 @@ async def test_reject_calls_batcher_add_modify_with_one(
     await msg.reject()
 
     assert msg.is_acted_on
-    _batcher(msg).add_modify_deadline.assert_awaited_once_with("sub1", "ack1", 1)
+    _batcher(msg).add_modify_deadline.assert_awaited_once_with("sub1", "ack1", 1, urgent=False)
 
 
 async def test_second_nack_is_noop(
@@ -439,3 +439,25 @@ async def test_redelivery_waits_for_in_flight_deadline_extension(
             await keep_alive_task
         await batcher.stop()
     assert applied == ([300] if race == "ack" else [300, delay])
+
+
+def test_received_message_hides_transport_attributes() -> None:
+    message = received_message.PubsubReceivedMessage(
+        raw_message=proto.PubsubMessage(
+            data=b"data",
+            attributes={"key": "val", "content_type": "json", "reply_to": "replies"},
+            message_id="msg1",
+        ),
+        ack_id="ack1",
+        delivery_attempt=1,
+        subscription_path="sub1",
+        channel_name="chan1",
+        server=MagicMock(_control_batcher=_FakeBatcher()),
+        stream_ack_deadline_seconds=300,
+    )
+
+    assert (message.headers, message.content_type, message.reply_to) == (
+        {"key": "val"},
+        "json",
+        "replies",
+    )

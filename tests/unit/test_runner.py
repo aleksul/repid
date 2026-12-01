@@ -1326,3 +1326,81 @@ async def test_actor_failure_after_ack_does_not_settle_again() -> None:
     message.ack.assert_awaited_once()
     message.nack.assert_not_awaited()
     message.reject.assert_not_awaited()
+
+
+async def test_delivery_reject_skips_settled_message() -> None:
+    message = Mock(is_acted_on=True, reject=AsyncMock())
+    delivery = _Delivery(message, _Budget(Concurrency()))
+
+    await delivery.reject()
+
+    message.reject.assert_not_awaited()
+    await delivery.finish()
+
+
+async def test_runner_subscriber_exception_without_health_check_server(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    server = InMemoryServer()
+
+    class FailingSubscriber:
+        def __init__(self) -> None:
+            self.task = asyncio.create_task(self._fail())
+
+        async def _fail(self) -> None:
+            raise RuntimeError("Subscriber failed")
+
+        async def pause(self) -> None:
+            pass
+
+        async def resume(self) -> None:
+            pass
+
+        async def close(self) -> None:
+            pass
+
+    async def failing_subscribe(*args: object, **kwargs: object) -> FailingSubscriber:  # noqa: ARG001
+        return FailingSubscriber()
+
+    router = Router()
+
+    @router.actor()
+    async def test_actor() -> None:
+        pass
+
+    async with server.connection():
+        runner = _Runner(actor_context=_make_actor_context(server))
+
+        with (
+            caplog.at_level(logging.CRITICAL, logger="repid"),
+            patch.object(server, "subscribe", side_effect=failing_subscribe),
+        ):
+            await runner.run(
+                channels_to_actors=router._actors_per_channel_address,
+                graceful_termination_timeout=0.1,
+            )
+
+    assert "runner.consumer.error" in caplog.text
+
+
+async def test_runner_subscribe_failure_shuts_down_without_subscriber() -> None:
+    server = InMemoryServer()
+    router = Router()
+
+    @router.actor()
+    async def test_actor() -> None:
+        pass
+
+    async with server.connection():
+        runner = _Runner(actor_context=_make_actor_context(server))
+
+        with (
+            patch.object(server, "subscribe", side_effect=RuntimeError("subscribe failed")),
+            pytest.raises(RuntimeError, match="subscribe failed"),
+        ):
+            await runner.run(
+                channels_to_actors=router._actors_per_channel_address,
+                graceful_termination_timeout=0.1,
+            )
+
+    assert runner._server_subscriber is None

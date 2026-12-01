@@ -8,7 +8,7 @@ from typing import Any
 from repid._utils._typing import override
 from repid._utils.is_installed import is_installed
 
-if is_installed("pydantic"):
+if is_installed("pydantic"):  # pragma: no branch
     from pydantic import BaseModel
 
 

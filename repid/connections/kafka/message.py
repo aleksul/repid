@@ -5,6 +5,7 @@ from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING, Any
 
 from repid.connections.abc import MessageAction, ReceivedMessageT
+from repid.connections.kafka.constants import CONTENT_TYPE_HEADER, REPLY_TO_HEADER
 
 if TYPE_CHECKING:
     from repid.connections.kafka.message_broker import KafkaServer
@@ -34,13 +35,17 @@ class KafkaReceivedMessage(ReceivedMessageT):
 
         self._headers: dict[str, str] = {}
         self._content_type: str | None = None
+        self._reply_to: str | None = None
 
         if record.headers:
             for k, v in record.headers:
-                if k == "content-type":
-                    self._content_type = v.decode(errors="replace") if v is not None else ""
+                value = v.decode(errors="replace") if v is not None else ""
+                if k == CONTENT_TYPE_HEADER:
+                    self._content_type = value
+                elif k == REPLY_TO_HEADER:
+                    self._reply_to = value or None
                 else:
-                    self._headers[k] = v.decode(errors="replace") if v is not None else ""
+                    self._headers[k] = value
 
     @property
     def is_owned(self) -> bool:
@@ -61,7 +66,7 @@ class KafkaReceivedMessage(ReceivedMessageT):
 
     @property
     def reply_to(self) -> str | None:
-        return None
+        return self._reply_to
 
     @property
     def channel(self) -> str:
@@ -149,7 +154,9 @@ class KafkaReceivedMessage(ReceivedMessageT):
 
         headers = [(key, value.encode()) for key, value in self._headers.items()]
         if self._content_type:
-            headers.append(("content-type", self._content_type.encode()))
+            headers.append((CONTENT_TYPE_HEADER, self._content_type.encode()))
+        if self._reply_to:
+            headers.append((REPLY_TO_HEADER, self._reply_to.encode()))
         if action is MessageAction.nacked:
             headers.append(("x-original-topic", self._channel.encode()))
             headers.append(("x-original-offset", str(self._record.offset).encode()))

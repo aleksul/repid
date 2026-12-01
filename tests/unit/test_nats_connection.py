@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Awaitable, Callable
 from functools import partial
-from typing import Any
+from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import nats
@@ -18,8 +18,10 @@ from repid.connections.abc import MessageAction, ReceivedMessageT
 from repid.connections.nats.message_broker import (
     NatsReceivedMessage,
     NatsServer,
+    NatsSubscriber,
     _delivery_ack_wait,
 )
+from repid.data import MessageData
 from tests.intake import callback_intake
 
 
@@ -779,3 +781,138 @@ async def test_nats_held_delivery_survives_pause_and_returns_on_close(close: boo
                 callback.assert_awaited_once()
     finally:
         await subscriber.close()
+
+
+async def test_nats_pause_during_inbox_check_skips_rebind() -> None:
+    server, js, first_sub = _server_with_durable()
+    original = js.consumer_info.side_effect("stream", "jobs_group")
+    original.push_bound = False
+    winner: MagicMock = js.consumer_info.side_effect("stream", "jobs_group")
+    winner.config.deliver_subject = "winner"
+    js.add_consumer.return_value = original
+    lookups = 0
+
+    async def consumer_info(_stream: str, _durable: str) -> MagicMock:
+        nonlocal lookups
+        lookups += 1
+        if lookups == 1:
+            raise NotFoundError()
+        # Pausing while the inbox is checked drops the subscription first.
+        await subscriber.pause()
+        return winner
+
+    js.consumer_info.side_effect = consumer_info
+    subscriber = await server.subscribe(
+        intake=callback_intake({"jobs": AsyncMock()}),
+    )
+    try:
+        async with asyncio.timeout(1):
+            while lookups < 2 or subscriber.is_active:
+                await asyncio.sleep(0)
+            await asyncio.sleep(0)
+        js.subscribe_bind.assert_awaited_once()
+        first_sub.unsubscribe.assert_awaited_once()
+    finally:
+        await subscriber.close()
+
+
+async def test_nats_cancelled_resume_after_newer_pause_does_not_pause_again() -> None:
+    server, js, initial = _server_with_durable()
+    original_consumer_info: Callable[[str, str], MagicMock] = js.consumer_info.side_effect
+    subscriber = await server.subscribe(intake=callback_intake({"jobs": AsyncMock()}))
+    looking_up = asyncio.Event()
+
+    async def lookup(_stream: str, _durable: str) -> MagicMock:
+        looking_up.set()
+        await asyncio.Future()
+        raise AssertionError("unreachable")
+
+    try:
+        async with asyncio.timeout(1):
+            while js.subscribe_bind.await_count < 1:
+                await asyncio.sleep(0)
+            await subscriber.pause()
+            js.consumer_info.side_effect = lookup
+            resuming = asyncio.create_task(subscriber.resume())
+            await looking_up.wait()
+            await subscriber.pause()
+            with patch.object(subscriber, "pause", AsyncMock()) as pause:
+                resuming.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await resuming
+            pause.assert_not_awaited()
+            assert not subscriber.is_active
+            js.consumer_info.side_effect = original_consumer_info
+    finally:
+        await subscriber.close()
+    initial.unsubscribe.assert_awaited()
+
+
+async def test_nats_cancelled_binding_does_not_raise_from_callback() -> None:
+    server, _, _ = _server_with_durable()
+    subscriber = cast(
+        NatsSubscriber,
+        await server.subscribe(intake=callback_intake({"jobs": AsyncMock()})),
+    )
+
+    async def bind() -> None:
+        await asyncio.Future()
+
+    binding = asyncio.create_task(bind())
+    subscriber._bindings.add(binding)
+    binding.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await binding
+
+    subscriber._binding_done(binding)
+
+    assert binding not in subscriber._bindings
+    await subscriber.close()
+
+
+async def _nats_wire_headers(message: MessageData) -> dict[str, str]:
+    server = NatsServer("nats://localhost:4222")
+    server._nc = MagicMock(is_connected=True)
+    server._js = MagicMock(publish=AsyncMock())
+    await server.publish(channel="chan", message=message)
+    headers: dict[str, str] = server._js.publish.await_args.kwargs["headers"]
+    return headers
+
+
+async def test_nats_publish_round_trips_reply_to_and_content_type() -> None:
+    headers = await _nats_wire_headers(
+        MessageData(
+            payload=b"job",
+            headers={"x-trace": "1"},
+            content_type="text/plain",
+            reply_to="replies",
+        ),
+    )
+
+    message = _make_nats_received_message(
+        MagicMock(data=b"job", headers=headers, reply="$JS.ACK.stream.durable.1.1.1.1.1"),
+    )
+
+    assert (message.headers, message.content_type, message.reply_to) == (
+        {"x-trace": "1"},
+        "text/plain",
+        "replies",
+    )
+
+
+async def test_nats_dead_letter_keeps_reply_to_and_content_type() -> None:
+    server = NatsServer("nats://localhost:4222")
+    server._js = MagicMock(publish=AsyncMock())
+    wire = {"x-trace": "1", "content-type": "text/plain", "reply-to": "replies"}
+    message = NatsReceivedMessage(
+        MagicMock(data=b"job", headers=wire, reply="$JS.ACK.x", ack=AsyncMock()),
+        server,
+        "chan",
+    )
+
+    await message.nack()
+
+    assert server._js.publish.await_args.kwargs["headers"] == {
+        **wire,
+        "x-repid-original-channel": "chan",
+    }

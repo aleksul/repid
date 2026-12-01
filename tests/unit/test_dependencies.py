@@ -918,3 +918,51 @@ async def test_resolve_dependencies_cancellation_cancels_depends() -> None:
     with pytest.raises(asyncio.CancelledError):
         await resolving
     assert cancelled.is_set()
+
+
+def test_sync_local_dependency_resolves_module_level_annotations() -> None:
+    # A sync dependency is wrapped by asyncify, whose module doesn't define `Message`.
+    def _dependency(msg: Message) -> str:
+        return msg.channel
+
+    dep = Depends(_dependency)
+
+    assert isinstance(dep._subdependencies["msg"], MessageDependency)
+
+
+async def test_depends_ignores_variadic_parameters_and_message_subdependency() -> None:
+    app = Repid()
+    router = Router()
+
+    received = None
+
+    def _dependency(msg: Message, *args: str, **kwargs: str) -> str:  # noqa: ARG001
+        return msg.channel
+
+    @router.actor
+    async def myactor(d: Annotated[str, Depends(_dependency)]) -> None:
+        nonlocal received
+        received = d
+
+    app.include_router(router)
+
+    async with TestClient(app) as client:
+        await client.send_message_json(
+            channel="default",
+            payload={},
+            headers={"topic": "myactor"},
+        )
+
+    assert received == "default"
+
+
+def test_basic_converter_maps_no_headers_for_message_dependencies() -> None:
+    def _dependency(msg: Message) -> str:
+        return msg.channel
+
+    async def fn(msg: Message, d: Annotated[str, Depends(_dependency)]) -> None: ...
+
+    converter = BasicConverter(fn, correlation_id=None, fn_locals={"_dependency": _dependency})
+
+    assert converter.headers_id_to_name == {}
+    assert converter.header_defaults == {}

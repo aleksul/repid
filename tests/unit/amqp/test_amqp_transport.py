@@ -4,18 +4,24 @@ import asyncio
 import socket
 import struct
 import sys
+from dataclasses import dataclass, field
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import pytest
 
+from repid._utils._typing import override
 from repid.connections.amqp._uamqp._encode import performative_to_bytes
+from repid.connections.amqp._uamqp.outcomes import Accepted
 from repid.connections.amqp._uamqp.performatives import (
     CloseFrame,
+    DispositionFrame,
     EmptyFrame,
+    FlowFrame,
     OpenFrame,
     SASLMechanism,
 )
+from repid.connections.amqp.protocol import transport as transport_module
 from repid.connections.amqp.protocol.events import EventEmitter
 from repid.connections.amqp.protocol.transport import (
     AMQP_HEADER,
@@ -24,11 +30,43 @@ from repid.connections.amqp.protocol.transport import (
     ConnectionClosedError,
     ConnectionTimeoutError,
     FrameError,
+    IdleTimeoutError,
     TransportConfig,
     TransportError,
 )
 
 from .utils import FakeStreamReader, FakeStreamWriter
+
+
+@dataclass(slots=True)
+class RecordingWriter(FakeStreamWriter):
+    writes: list[bytes] = field(default_factory=list)
+
+    @override
+    def write(self, data: bytes) -> None:
+        self.writes.append(bytes(data))
+        FakeStreamWriter.write(self, data)
+
+
+def _connected_transport(writer: FakeStreamWriter) -> AmqpTransport:
+    transport = AmqpTransport(TransportConfig(host="h", port=5672))
+    transport.set_frame_size_limits(inbound=1 << 20, outbound=1 << 20)
+    transport._writer = writer  # pyrefly: ignore[bad-assignment]
+    return transport
+
+
+def _disposition(delivery_id: int) -> DispositionFrame:
+    return DispositionFrame(
+        role=True,
+        first=delivery_id,
+        last=delivery_id,
+        settled=True,
+        state=Accepted(),
+    )
+
+
+def _encoded(*frames: DispositionFrame | FlowFrame) -> bytes:
+    return b"".join(performative_to_bytes(frame, 0) for frame in frames)
 
 
 async def test_amqp_transport_exchange_updates_diagnostics() -> None:
@@ -470,3 +508,312 @@ def test_amqp_transport_keepalive_no_socket() -> None:
         patch.object(mock_writer, "get_extra_info", Mock(return_value=None)),
     ):
         transport._configure_keepalive()
+
+
+async def test_transport_connect_without_keepalive_and_close_twice() -> None:
+    writer = FakeStreamWriter()
+    reader = FakeStreamReader(bytearray())
+
+    async def fake_open_connection(*_args: Any, **_kwargs: Any) -> tuple[Any, Any]:
+        return reader, writer
+
+    transport = AmqpTransport(TransportConfig(host="localhost", port=5672, tcp_keepalive=False))
+    with (
+        patch.object(asyncio, "open_connection", fake_open_connection),
+        patch.object(transport, "_configure_keepalive") as configure,
+    ):
+        await transport.connect()
+
+    configure.assert_not_called()
+    await transport.close()
+    # Closing again finds no writer and does nothing.
+    await transport.close()
+    assert transport.is_connected is False
+
+
+def test_amqp_transport_keepalive_other_platform_only_enables_keepalive() -> None:
+    transport = AmqpTransport(TransportConfig(host="localhost", port=5672))
+    mock_socket = Mock()
+    mock_writer = FakeStreamWriter()
+
+    with (
+        patch.object(transport, "_writer", mock_writer),
+        patch.object(mock_writer, "get_extra_info", Mock(return_value=mock_socket)),
+        patch.object(sys, "platform", "win32"),
+    ):
+        transport._configure_keepalive()
+
+    mock_socket.setsockopt.assert_called_once_with(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+
+
+async def test_amqp_transport_idle_timeout_when_no_frame_arrives() -> None:
+    transport = AmqpTransport(TransportConfig(host="h", port=5672, idle_timeout=0.01))
+    silence = asyncio.Event()
+
+    async def wait_forever(_n: int) -> bytes:
+        await silence.wait()
+        raise AssertionError("unreachable")
+
+    reader = MagicMock()
+    reader.readexactly.side_effect = wait_forever
+    transport._reader = reader
+
+    with pytest.raises(IdleTimeoutError, match=r"No data received for 0\.01s"):
+        await transport.read_frame()
+
+
+async def test_amqp_transport_large_frame_trickling_in_is_not_idle() -> None:
+    body = performative_to_bytes(
+        OpenFrame(container_id="c", properties={"pad": "x" * 200_000}),
+    )[8:]
+    frame = struct.pack(">IBBH", 8 + len(body), 2, 0, 0) + body
+    transport = AmqpTransport(TransportConfig(host="h", port=5672, idle_timeout=0.05))
+    transport.set_frame_size_limits(inbound=len(frame), outbound=len(frame))
+    source = FakeStreamReader(bytearray(frame))
+    chunk_sizes: list[int] = []
+
+    async def slow_but_steady(n: int) -> bytes:
+        # Each chunk arrives inside the idle timeout, but the whole frame takes longer.
+        await asyncio.sleep(0.02)
+        chunk_sizes.append(n)
+        return await source.readexactly(n)
+
+    reader = MagicMock()
+    reader.readexactly.side_effect = slow_but_steady
+    transport._reader = reader
+
+    channel, performative = await transport.read_frame()
+
+    assert channel == 0
+    assert isinstance(performative, OpenFrame)
+    assert len(chunk_sizes) >= 4  # header plus a body split into 64 KiB pieces
+
+
+async def test_amqp_transport_writes_frames_of_one_cycle_together() -> None:
+    writer = RecordingWriter()
+    transport = _connected_transport(writer)
+    frames = [_disposition(delivery_id) for delivery_id in range(3)]
+
+    for frame in frames:
+        await transport.send_performative(0, frame)
+
+    # The first frame of a cycle goes out at once; the rest wait for the cycle to end.
+    assert writer.writes == [_encoded(frames[0])]
+    await asyncio.sleep(0)
+    assert writer.writes == [_encoded(frames[0]), _encoded(frames[1], frames[2])]
+    assert transport.metrics.frames_sent == 3
+
+    # A new cycle starts over with an immediate write.
+    await transport.send_performative(0, frames[0])
+    assert writer.writes[-1] == _encoded(frames[0])
+
+
+async def test_amqp_transport_writes_one_queued_frame_as_is() -> None:
+    writer = RecordingWriter()
+    transport = _connected_transport(writer)
+    first, second = _disposition(0), _disposition(1)
+
+    await transport.send_performative(0, first)
+    await transport.send_performative(0, second)
+    await asyncio.sleep(0)
+
+    assert writer.writes == [_encoded(first), _encoded(second)]
+
+
+async def test_amqp_transport_writes_flow_frames_at_once() -> None:
+    writer = RecordingWriter()
+    transport = _connected_transport(writer)
+    first, second = _disposition(0), _disposition(1)
+    flow = FlowFrame(next_incoming_id=0, incoming_window=1, next_outgoing_id=0, outgoing_window=1)
+
+    await transport.send_performative(0, first)
+    await transport.send_performative(0, second)
+    await transport.send_performative(0, flow)
+
+    # Credit is not held back, and the frames queued before it keep their order.
+    assert writer.writes == [_encoded(first), _encoded(second, flow)]
+
+
+async def test_amqp_transport_writes_queued_frames_past_the_coalesce_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    writer = RecordingWriter()
+    transport = _connected_transport(writer)
+    frames = [_disposition(delivery_id) for delivery_id in range(3)]
+    monkeypatch.setattr(transport_module, "COALESCE_LIMIT", len(_encoded(frames[0])) * 2)
+
+    for frame in frames:
+        await transport.send_performative(0, frame)
+
+    assert writer.writes == [_encoded(frames[0]), _encoded(frames[1], frames[2])]
+
+
+async def test_amqp_transport_raw_write_follows_queued_frames() -> None:
+    writer = RecordingWriter()
+    transport = _connected_transport(writer)
+    first, second = _disposition(0), _disposition(1)
+
+    await transport.send_performative(0, first)
+    await transport.send_performative(0, second)
+    await transport.write(b"raw")
+
+    assert writer.writes == [_encoded(first), _encoded(second), b"raw"]
+
+
+async def test_amqp_transport_close_writes_queued_frames() -> None:
+    writer = RecordingWriter()
+    transport = _connected_transport(writer)
+    first, second = _disposition(0), _disposition(1)
+
+    await transport.send_performative(0, first)
+    await transport.send_performative(0, second)
+    await transport.close()
+
+    assert writer.writes == [_encoded(first), _encoded(second)]
+    assert writer.closed
+
+
+async def test_amqp_transport_queued_frames_stay_with_their_connection() -> None:
+    old, new = RecordingWriter(), RecordingWriter()
+    transport = _connected_transport(old)
+    first, second, third = _disposition(0), _disposition(1), _disposition(2)
+
+    await transport.send_performative(0, first)
+    await transport.send_performative(0, second)
+    transport._writer = new  # pyrefly: ignore[bad-assignment]
+    await transport.send_performative(0, third)
+
+    assert old.writes == [_encoded(first), _encoded(second)]
+    await asyncio.sleep(0)
+    assert new.writes == [_encoded(third)]
+
+
+async def test_amqp_transport_drops_frames_for_a_closing_connection() -> None:
+    writer = RecordingWriter()
+    transport = _connected_transport(writer)
+    writer.closed = True
+
+    await transport.send_performative(0, _disposition(0))
+    await transport.send_performative(0, _disposition(1))
+    await asyncio.sleep(0)
+
+    assert writer.writes == []
+
+
+def _silent_reader() -> MagicMock:
+    silence = asyncio.Event()
+
+    async def wait_forever(_n: int) -> bytes:
+        await silence.wait()
+        raise AssertionError("unreachable")
+
+    reader = MagicMock()
+    reader.readexactly.side_effect = wait_forever
+    return reader
+
+
+async def test_amqp_transport_canceled_read_is_not_an_idle_timeout() -> None:
+    transport = AmqpTransport(TransportConfig(host="h", port=5672, idle_timeout=60))
+    transport._reader = _silent_reader()
+    read = asyncio.create_task(transport.read_frame())
+    await asyncio.sleep(0)
+
+    read.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await read
+    await transport.close()
+
+
+async def test_amqp_transport_idle_timeout_yields_to_a_concurrent_cancel() -> None:
+    transport = AmqpTransport(TransportConfig(host="h", port=5672, idle_timeout=60))
+    transport._reader = _silent_reader()
+    read = asyncio.create_task(transport.read_frame())
+    await asyncio.sleep(0)
+
+    # The watchdog expires the read while something else cancels it as well.
+    transport._idle_expired = True
+    read.cancel()
+    read.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await read
+    await transport.close()
+
+
+async def test_amqp_transport_idle_watchdog_rests_between_reads() -> None:
+    frame = performative_to_bytes(EmptyFrame(), 0)
+    transport = AmqpTransport(TransportConfig(host="h", port=5672, idle_timeout=0.01))
+    transport._reader = FakeStreamReader(bytearray(frame * 2))  # pyrefly: ignore[bad-assignment]
+
+    await transport.read_frame()
+    # No read waits when the watchdog fires, so it stands down until the next read.
+    await asyncio.sleep(0.03)
+    assert transport._idle_watchdog is None
+
+    _channel, performative = await transport.read_frame()
+    assert isinstance(performative, EmptyFrame)
+    assert transport._idle_watchdog is not None
+    await transport.close()
+    assert transport._idle_watchdog is None
+
+
+async def test_amqp_transport_reads_without_idle_timeout() -> None:
+    frame = performative_to_bytes(EmptyFrame(), 0)
+    transport = AmqpTransport(TransportConfig(host="h", port=5672, idle_timeout=None))
+    transport._reader = FakeStreamReader(bytearray(frame))  # pyrefly: ignore[bad-assignment]
+
+    _channel, performative = await transport.read_frame()
+
+    assert isinstance(performative, EmptyFrame)
+    assert transport._idle_watchdog is None
+
+
+async def test_amqp_transport_reads_again_after_an_idle_timeout() -> None:
+    frame = performative_to_bytes(EmptyFrame(), 0)
+    transport = AmqpTransport(TransportConfig(host="h", port=5672, idle_timeout=0.01))
+    reader = asyncio.StreamReader()
+    transport._reader = reader
+
+    with pytest.raises(IdleTimeoutError):
+        await transport.read_frame()
+
+    # The expired read consumed nothing and left no idle state behind.
+    assert not transport._idle_expired
+    assert transport._idle_reader is None
+    reader.feed_data(frame)
+    _channel, performative = await asyncio.wait_for(transport.read_frame(), 1)
+    assert isinstance(performative, EmptyFrame)
+    await transport.close()
+
+
+async def test_amqp_transport_data_already_buffered_at_an_idle_timeout_is_kept() -> None:
+    frame = performative_to_bytes(EmptyFrame(), 0)
+    transport = AmqpTransport(TransportConfig(host="h", port=5672, idle_timeout=60))
+    reader = asyncio.StreamReader()
+    transport._reader = reader
+    read = asyncio.create_task(transport.read_frame())
+    await asyncio.sleep(0)
+
+    # Data and the watchdog's expiry land in the same cycle: the read times out, as with
+    # asyncio.timeout, but the bytes stay buffered for the next read.
+    reader.feed_data(frame)
+    transport._idle_expired = True
+    read.cancel()
+    with pytest.raises(IdleTimeoutError):
+        await read
+
+    _channel, performative = await asyncio.wait_for(transport.read_frame(), 1)
+    assert isinstance(performative, EmptyFrame)
+    await transport.close()
+
+
+async def test_amqp_transport_idle_timeout_needs_a_task() -> None:
+    transport = AmqpTransport(TransportConfig(host="h", port=5672, idle_timeout=60))
+    transport._reader = asyncio.StreamReader()
+
+    with (
+        patch.object(asyncio, "current_task", return_value=None),
+        pytest.raises(RuntimeError, match="inside a task"),
+    ):
+        await transport.read_frame()

@@ -322,6 +322,15 @@ def test_build_attributes() -> None:
     attrs3 = server._build_attributes(msg3, {"attributes": {"extra": "val"}})
     assert attrs3 == {"h1": "v1", "content_type": "application/json", "extra": "val"}
 
+    msg4 = MagicMock(headers=None, content_type=None, reply_to="replies")
+    assert server._build_attributes(msg4, None) == {"reply_to": "replies"}
+
+    # Parameters without an attributes mapping add nothing.
+    assert server._build_attributes(msg3, {"ordering_key": "key"}) == {
+        "h1": "v1",
+        "content_type": "application/json",
+    }
+
 
 async def test_connect_failure_after_channel_creation_cleans_up_and_can_retry() -> None:
     server = message_broker.PubsubServer(default_project="p", use_google_auth=False)

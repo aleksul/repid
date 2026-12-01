@@ -1,7 +1,7 @@
 import httpx2
 import pytest
 
-from repid import Repid, Router
+from repid import AsyncAPIServer, AsyncAPIServerSettings, Repid, Router
 from repid.connections.in_memory import InMemoryServer
 
 
@@ -218,3 +218,18 @@ async def test_send_message_both_channel_and_operation_id() -> None:
                 operation_id="some_op",
                 payload=b"test",
             )
+
+
+async def test_asyncapi_server_start_is_idempotent_and_stop_before_start_is_noop() -> None:
+    server = AsyncAPIServer(
+        schema=Repid().generate_asyncapi_schema(),
+        server_settings=AsyncAPIServerSettings(address="127.0.0.1", port=18133),
+    )
+
+    await server.stop()
+    await server.start()
+    running = server._server
+    await server.start()
+
+    assert server._server is running
+    await server.stop()

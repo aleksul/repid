@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import ssl
 from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager, suppress
 from typing import TYPE_CHECKING, Any
@@ -8,24 +9,37 @@ from urllib.parse import quote, urlparse
 from uuid import uuid4
 
 from repid.connections.abc import CapabilitiesT, Intake, SentMessageT, SubscriberT
-from repid.connections.amqp._uamqp.message import Properties
+from repid.connections.amqp._uamqp.message import Header, Properties
 from repid.connections.amqp.protocol import (
     AmqpConnection,
     ConnectionConfig,
     ManagedSession,
 )
+from repid.connections.amqp.protocol.session import DEFAULT_SESSION_WINDOW
 from repid.connections.amqp.subscriber import AmqpSubscriber
 
 logger = logging.getLogger("repid.connections.amqp")
 
-# Link credit is a uint; without a message limit, grant the most it can express.
-_MAX_LINK_CREDIT = 2**32 - 1
+# Without a message limit, grant the most credit a peer can add to its delivery-count:
+# RFC 1982 serial arithmetic (used by AMQP 1.0 sequence numbers) only defines additions
+# below 2**31, and RabbitMQ closes the session when a flow exceeds it.
+_MAX_LINK_CREDIT = 2**31 - 1
 
 
 def _link_credit(limit: int | None, prefetch: int) -> int:
     if limit is None:
         return _MAX_LINK_CREDIT
     return min(limit + prefetch, _MAX_LINK_CREDIT)
+
+
+def _credit_batch(limit: int | None, prefetch: int) -> int:
+    """How many settled deliveries' credit to restore with one FLOW.
+
+    Batching saves a FLOW per delivery, but credit held back cannot carry deliveries.
+    Only credit beyond the message limit may wait, so the worker is never starved.
+    """
+    spare = _MAX_LINK_CREDIT if limit is None else prefetch
+    return max(1, spare // 4)
 
 
 if TYPE_CHECKING:
@@ -51,9 +65,23 @@ class AmqpServer:
         subscribe_naming_strategy: Callable[[str], str] | None = None,
         session_window: int | None = None,
         prefetch: int = 0,
+        ssl_context: ssl.SSLContext | None = None,
+        idle_timeout: float | None = 60.0,
     ) -> None:
+        """
+        Args:
+            dsn: Broker address, e.g. `amqp://user:pass@host:5672`. The `amqps` scheme turns on
+                TLS with the system's default trust store, on port 5671 unless one is given.
+            ssl_context: TLS settings, e.g. for a private CA or a client certificate. Passing
+                one turns on TLS whatever the scheme.
+            idle_timeout: Seconds without any data from the broker before the connection is
+                treated as dead and re-established. The broker is asked to heartbeat at least
+                twice in that time. `None` disables the check.
+        """
         if prefetch < 0:
             raise ValueError("prefetch must be non-negative")
+        if idle_timeout is not None and idle_timeout <= 0:
+            raise ValueError("idle_timeout must be greater than 0")
         self.dsn = dsn
         # Deliveries held beyond the worker's message limit, as extra link credit.
         self._prefetch = prefetch
@@ -82,8 +110,14 @@ class AmqpServer:
         self._host = f"{parsed.hostname}:{parsed.port}" if parsed.port else str(parsed.hostname)
         self._pathname = parsed.path if parsed.path != "/" else None
 
+        self._protocol = parsed.scheme or "amqp"
+        if ssl_context is None and self._protocol == "amqps":
+            ssl_context = ssl.create_default_context()
+        self._ssl_context = ssl_context
+        self._idle_timeout = idle_timeout
+
         self._conn_host = parsed.hostname or "localhost"
-        self._conn_port = parsed.port or 5672
+        self._conn_port = parsed.port or (5671 if ssl_context is not None else 5672)
         self._conn_username = parsed.username
         self._conn_password = parsed.password
         if session_window is not None and session_window <= 0:
@@ -114,7 +148,7 @@ class AmqpServer:
 
     @property
     def protocol(self) -> str:
-        return "amqp"
+        return self._protocol
 
     @property
     def pathname(self) -> str | None:
@@ -182,21 +216,15 @@ class AmqpServer:
                     await self._connection.close()
                 self._connection = None
                 self._managed_session = None
-            if self._session_window is None:
-                config = ConnectionConfig(
-                    host=self._conn_host,
-                    port=self._conn_port,
-                    username=self._conn_username,
-                    password=self._conn_password,
-                )
-            else:
-                config = ConnectionConfig(
-                    host=self._conn_host,
-                    port=self._conn_port,
-                    username=self._conn_username,
-                    password=self._conn_password,
-                    session_window=self._session_window,
-                )
+            config = ConnectionConfig(
+                host=self._conn_host,
+                port=self._conn_port,
+                username=self._conn_username,
+                password=self._conn_password,
+                ssl_context=self._ssl_context,
+                idle_timeout=self._idle_timeout,
+                session_window=self._session_window or DEFAULT_SESSION_WINDOW,
+            )
             self._connection = AmqpConnection(config)
             try:
                 await self._connection.connect()
@@ -282,6 +310,9 @@ class AmqpServer:
 
         # Prepare server-specific parameters for uAMQP
         header = params.get("header")
+        if header is None:
+            # The spec's default is non-durable, which lets a broker drop messages on restart.
+            header = Header(durable=True)
         properties = params.get("properties")
         message_reply_to = message.reply_to
         message_content_type = message.content_type
@@ -349,6 +380,10 @@ class AmqpServer:
             intake=intake,
             prefetch_by_queue={
                 channel: _link_credit(channel_intake.limits.messages, self._prefetch)
+                for channel, channel_intake in channels.items()
+            },
+            credit_batch_by_queue={
+                channel: _credit_batch(channel_intake.limits.messages, self._prefetch)
                 for channel, channel_intake in channels.items()
             },
             managed_session=self._managed_session,

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from botocore.exceptions import ClientError
@@ -15,6 +15,7 @@ from repid.connections.sqs.constants import (
 )
 from repid.connections.sqs.message import SqsReceivedMessage
 from repid.connections.sqs.message_broker import SqsServer
+from repid.data import MessageData
 
 
 def _dlq_queue_strategy(channel: str) -> str:
@@ -358,3 +359,79 @@ async def test_settlement_after_failed_dlq_delete_only_deletes(retry: str) -> No
     server._client.send_message.assert_awaited_once()
     assert server._client.delete_message.await_count == 2
     server._client.change_message_visibility.assert_not_awaited()
+
+
+def test_attributes_without_string_values_are_ignored() -> None:
+    message = SqsReceivedMessage(
+        server=_server(),
+        channel="orders",
+        queue_url="orders-url",
+        msg={
+            "ReceiptHandle": "receipt",
+            "Body": "payload",
+            "MessageAttributes": {
+                "content-type": {"DataType": "Binary", "BinaryValue": b"text/plain"},
+                "x-binary": {"DataType": "Binary", "BinaryValue": b"\x00"},
+                "x-text": {"DataType": "String", "StringValue": "value"},
+            },
+        },
+        visibility_timeout=30,
+    )
+
+    assert message.headers == {"x-text": "value"}
+    assert message.content_type is None
+
+
+async def test_sqs_publish_round_trips_reply_to_and_content_type() -> None:
+    server = SqsServer()
+    server._client = MagicMock(send_message=AsyncMock())
+    with patch.object(server, "_get_queue_url", AsyncMock(return_value="orders-url")):
+        await server.publish(
+            channel="orders",
+            message=MessageData(
+                payload=b"job",
+                headers={"trace-id": "trace"},
+                content_type="text/plain",
+                reply_to="replies",
+            ),
+        )
+    sent: dict[str, Any] = server._client.send_message.await_args.kwargs
+
+    message = SqsReceivedMessage(
+        server=_server(),
+        channel="orders",
+        queue_url="orders-url",
+        msg={"Body": sent["MessageBody"], "MessageAttributes": sent["MessageAttributes"]},
+    )
+
+    assert (message.payload, message.headers, message.content_type, message.reply_to) == (
+        b"job",
+        {"trace-id": "trace"},
+        "text/plain",
+        "replies",
+    )
+
+
+async def test_sqs_nack_dead_letter_keeps_reply_to() -> None:
+    server = _server()
+    message = SqsReceivedMessage(
+        server=server,
+        channel="orders",
+        queue_url="orders-url",
+        msg={
+            "ReceiptHandle": "receipt",
+            "Body": "cGF5bG9hZA==",
+            "MessageAttributes": {"reply-to": {"DataType": "String", "StringValue": "replies"}},
+        },
+    )
+
+    await message.nack()
+
+    sent: dict[str, Any] = server._client.send_message.await_args.kwargs
+    dlq_message = SqsReceivedMessage(
+        server=server,
+        channel="orders-dlq",
+        queue_url="dlq-url",
+        msg={"Body": sent["MessageBody"], "MessageAttributes": sent["MessageAttributes"]},
+    )
+    assert (dlq_message.headers, dlq_message.reply_to) == ({}, "replies")

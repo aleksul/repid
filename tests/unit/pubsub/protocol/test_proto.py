@@ -306,3 +306,37 @@ def test_deserialize_extra_types_unknown_fields() -> None:
     str_resp = proto.StreamingPullResponse.deserialize(base_str_resp + unknown_field)
     assert len(str_resp.received_messages) == 1
     assert str_resp.received_messages[0].ack_id == "a"
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        proto.PublishRequest(),
+        proto.ReceivedMessage(),
+        proto.AcknowledgeRequest(),
+        proto.ModifyAckDeadlineRequest(),
+        proto.StreamingPullRequest(),
+    ],
+    ids=lambda message: type(message).__name__,
+)
+def test_default_fields_are_omitted_from_wire_format(
+    message: proto.PublishRequest
+    | proto.ReceivedMessage
+    | proto.AcknowledgeRequest
+    | proto.ModifyAckDeadlineRequest
+    | proto.StreamingPullRequest,
+) -> None:
+    # Proto3 leaves out scalar fields that hold their default value.
+    assert message.serialize() == b""
+
+
+@pytest.mark.parametrize("value", [0, 1, 127, 128, 255, 16383, 16384, 2**32, 2**63 - 1])
+def test_varint_round_trips_on_both_sides_of_one_byte(value: int) -> None:
+    encoded = proto._encode_varint(value)
+
+    assert proto._decode_varint(b"\xff" + encoded + b"\x00", 1) == (value, 1 + len(encoded))
+
+
+def test_varint_decoding_past_the_end_is_truncated() -> None:
+    with pytest.raises(ValueError, match="Truncated varint"):
+        proto._decode_varint(b"\x01", 1)

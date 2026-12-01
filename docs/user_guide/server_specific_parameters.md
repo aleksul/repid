@@ -63,7 +63,9 @@ await app.send_message_json(
 The supported keys include:
 
 - `header` (`AmqpHeader`): Override the AMQP header. Includes properties like `durable`, `priority`,
-  `ttl` (Time to live in ms), `first_acquirer`, and `delivery_count`.
+  `ttl` (Time to live in ms), `first_acquirer`, and `delivery_count`. Without it, messages are sent
+  with `durable=True` so brokers keep them across restarts; a header you pass is used as given, and
+  its `durable` defaults to `False` as in the AMQP spec.
 - `properties` (`AmqpProperties`): Override standard AMQP properties. Includes properties like
   `message_id`, `user_id`, `to`, `subject`, `reply_to`, `correlation_id`, `content_type`,
   `content_encoding`, `absolute_expiry_time`, `creation_time`, `group_id`, `group_sequence`, and

@@ -14,6 +14,7 @@ from repid.connections.abc import (
     ServerT,
     SubscriberT,
 )
+from repid.connections.kafka.constants import CONTENT_TYPE_HEADER, REPLY_TO_HEADER
 from repid.connections.kafka.subscriber import KafkaSubscriber
 
 if TYPE_CHECKING:
@@ -217,7 +218,9 @@ class KafkaServer(ServerT):
             for k, v in message.headers.items():
                 headers.append((k, v.encode()))
         if message.content_type:
-            headers.append(("content-type", message.content_type.encode()))
+            headers.append((CONTENT_TYPE_HEADER, message.content_type.encode()))
+        if message.reply_to:
+            headers.append((REPLY_TO_HEADER, message.reply_to.encode()))
 
         await self._producer.send_and_wait(
             topic=channel,

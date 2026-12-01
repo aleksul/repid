@@ -11,9 +11,11 @@ import botocore.exceptions
 
 from repid.connections.abc import MessageAction, ReceivedMessageT
 from repid.connections.sqs.constants import (
+    CONTENT_TYPE_ATTRIBUTE,
     EMPTY_PAYLOAD_ATTRIBUTE,
     EMPTY_PAYLOAD_ATTRIBUTE_VALUE,
     EMPTY_PAYLOAD_BODY_PLACEHOLDER,
+    REPLY_TO_ATTRIBUTE,
 )
 
 if TYPE_CHECKING:
@@ -67,14 +69,17 @@ class SqsReceivedMessage(ReceivedMessageT):
 
         self._headers: dict[str, str] = {}
         self._content_type: str | None = None
+        self._reply_to: str | None = None
         self._is_empty_payload = False
 
         attributes = msg.get("MessageAttributes", {})
         for key, value in attributes.items():
             str_value = value.get("StringValue")
-            if key == "content-type":
+            if key == CONTENT_TYPE_ATTRIBUTE:
                 if str_value is not None:
                     self._content_type = str_value
+            elif key == REPLY_TO_ATTRIBUTE:
+                self._reply_to = str_value or None
             elif key == EMPTY_PAYLOAD_ATTRIBUTE:
                 self._is_empty_payload = str_value == EMPTY_PAYLOAD_ATTRIBUTE_VALUE
             elif str_value is not None:
@@ -103,7 +108,7 @@ class SqsReceivedMessage(ReceivedMessageT):
 
     @property
     def reply_to(self) -> str | None:
-        return None
+        return self._reply_to
 
     @property
     def channel(self) -> str:
@@ -236,9 +241,14 @@ class SqsReceivedMessage(ReceivedMessageT):
         for k, v in self._headers.items():
             message_attributes[k] = {"DataType": "String", "StringValue": v}
         if self._content_type:
-            message_attributes["content-type"] = {
+            message_attributes[CONTENT_TYPE_ATTRIBUTE] = {
                 "DataType": "String",
                 "StringValue": self._content_type,
+            }
+        if self._reply_to:
+            message_attributes[REPLY_TO_ATTRIBUTE] = {
+                "DataType": "String",
+                "StringValue": self._reply_to,
             }
         if self._is_empty_payload:
             message_attributes[EMPTY_PAYLOAD_ATTRIBUTE] = {

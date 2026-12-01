@@ -2,7 +2,7 @@ from typing import Any, Protocol
 
 from repid._utils import JSON_ENCODER, is_installed
 
-if is_installed("pydantic"):
+if is_installed("pydantic"):  # pragma: no branch
     import pydantic
 
 

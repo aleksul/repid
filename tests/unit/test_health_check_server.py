@@ -72,3 +72,15 @@ async def test_health_check_server_incorrect_endpoint(port: int, endpoint_name: 
         assert response.status_code == 404
 
     await h.stop()
+
+
+async def test_health_check_server_start_is_idempotent_and_stop_before_start_is_noop() -> None:
+    h = HealthCheckServer(HealthCheckServerSettings(address="127.0.0.1", port=18132))
+
+    await h.stop()
+    await h.start()
+    server = h._server
+    await h.start()
+
+    assert h._server is server
+    await h.stop()

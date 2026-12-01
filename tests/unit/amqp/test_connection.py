@@ -38,6 +38,7 @@ from repid.connections.amqp.protocol.transport import (
     SASL_HEADER,
     ConnectionClosedError,
     FrameError,
+    IdleTimeoutError,
 )
 
 from .utils import FakeConnection, FakeSession, FakeTransport, _set_connection_open
@@ -1759,3 +1760,333 @@ async def test_connection_close_cancels_heartbeat_task() -> None:
 
         assert mock_task.cancelled()
         assert conn._heartbeat_task is None
+
+
+async def test_connection_connect_after_stop_does_nothing() -> None:
+    conn = AmqpConnection(ConnectionConfig(host="localhost", port=5672))
+    conn._stop_event.set()
+
+    with patch.object(conn, "_do_connect", new_callable=AsyncMock) as do_connect:
+        await conn.connect()
+
+    do_connect.assert_not_awaited()
+
+
+async def test_connection_do_amqp_open_keeps_defaults_when_remote_omits_limits() -> None:
+    connection = AmqpConnection(ConnectionConfig(host="example.com"))
+    max_frame_size = connection._remote_max_frame_size
+    channel_max = connection._remote_channel_max
+    transport = FakeTransport(
+        protocol_headers=[AMQP_HEADER],
+        frames=[
+            (
+                0,
+                # Decoded frames leave fields the peer omitted as None.
+                OpenFrame(
+                    container_id="remote",
+                    max_frame_size=None,  # pyrefly: ignore[bad-argument-type]
+                    channel_max=None,  # pyrefly: ignore[bad-argument-type]
+                ),
+            ),
+        ],
+    )
+
+    with patch.object(connection, "_transport", transport):
+        await connection._do_amqp_open()
+
+    assert connection._remote_max_frame_size == max_frame_size
+    assert connection._remote_channel_max == channel_max
+
+
+async def test_connection_close_before_open_skips_close_frame() -> None:
+    conn = AmqpConnection(ConnectionConfig(host="localhost", port=5672))
+    conn._state_machine._state = ConnectionState.HDR_SENT
+
+    with (
+        patch.object(conn._transport, "send_performative", new_callable=AsyncMock) as send,
+        patch.object(conn._transport, "close", new_callable=AsyncMock),
+    ):
+        await conn.close()
+
+    send.assert_not_awaited()
+    assert conn.state == ConnectionState.ERROR
+
+
+async def test_connection_close_after_remote_close_ends_cleanly() -> None:
+    conn = AmqpConnection(ConnectionConfig(host="localhost", port=5672))
+    conn._state_machine._state = ConnectionState.CLOSE_RCVD
+
+    with (
+        patch.object(conn._transport, "send_performative", new_callable=AsyncMock) as send,
+        patch.object(conn._transport, "close", new_callable=AsyncMock),
+    ):
+        await conn.close()
+
+    send.assert_awaited_once()
+    assert conn.state == ConnectionState.END
+
+
+@pytest.mark.parametrize("error", [ConnectionClosedError("EOF"), RuntimeError("Error")])
+async def test_connection_read_loop_error_after_stop_keeps_state(error: Exception) -> None:
+    conn = AmqpConnection(ConnectionConfig(host="localhost", port=5672))
+    conn._state_machine._state = ConnectionState.OPENED
+
+    async def read_frame() -> tuple[int, Any]:
+        # close() stops the connection while a read is in flight.
+        conn._stop_event.set()
+        raise error
+
+    with patch.object(conn._transport, "read_frame", side_effect=read_frame):
+        await conn._read_loop()
+
+    assert conn.state == ConnectionState.OPENED
+
+
+async def test_connection_handle_performative_resolves_only_matching_pending_waiters() -> None:
+    conn = AmqpConnection(ConnectionConfig(host="localhost", port=5672))
+    loop = asyncio.get_running_loop()
+    unmatched: asyncio.Future[Any] = loop.create_future()
+    already_done: asyncio.Future[Any] = loop.create_future()
+    already_done.set_result("earlier")
+    conn._waiters.extend(
+        [
+            (lambda *_: False, unmatched),
+            (lambda *_: True, already_done),
+        ],
+    )
+
+    await conn._handle_performative(0, OpenFrame(container_id="remote"))
+
+    assert not unmatched.done()
+    assert already_done.result() == "earlier"
+    assert conn._waiters == [(conn._waiters[0][0], unmatched)]
+
+
+async def test_connection_handle_frame_error_after_stop_when_not_usable() -> None:
+    conn = AmqpConnection(ConnectionConfig(host="localhost", port=5672))
+    conn._state_machine._state = ConnectionState.HDR_SENT
+    conn._stop_event.set()
+
+    with patch.object(conn._transport, "send_performative", new_callable=AsyncMock) as send:
+        await conn._handle_frame_error(FrameError("bad frame"))
+
+    send.assert_not_awaited()
+    assert conn.state == ConnectionState.HDR_SENT
+
+
+async def test_connection_handle_close_after_own_close_does_not_reply() -> None:
+    conn = AmqpConnection(ConnectionConfig(host="localhost", port=5672))
+    conn._state_machine._state = ConnectionState.CLOSE_SENT
+
+    with (
+        patch.object(conn._transport, "send_performative", new_callable=AsyncMock) as send,
+        patch.object(conn._transport, "close", new_callable=AsyncMock),
+    ):
+        await conn._handle_close(CloseFrame())
+
+    send.assert_not_awaited()
+
+
+async def test_connection_create_session_skips_used_channels() -> None:
+    conn = AmqpConnection(ConnectionConfig(host="localhost", port=5672))
+    conn._state_machine._state = ConnectionState.OPENED
+    conn._remote_channel_max = 3
+    for channel in (0, 1):
+        conn._sessions[channel] = FakeSession(  # pyrefly: ignore[unsupported-operation]
+            connection=FakeConnection(),
+            channel=channel,
+        )
+
+    with patch.object(Session, "begin", new_callable=AsyncMock):
+        session = await conn.create_session()
+
+    assert session.channel == 2
+    assert conn._next_channel == 3
+
+
+async def test_connection_remove_session_keeps_other_sessions() -> None:
+    conn = AmqpConnection(ConnectionConfig(host="localhost", port=5672))
+    kept = FakeSession(connection=FakeConnection(), channel=1)
+    removed = FakeSession(connection=FakeConnection(), channel=2)
+    conn._sessions[1] = kept  # pyrefly: ignore[unsupported-operation]
+    conn._sessions[2] = removed  # pyrefly: ignore[unsupported-operation]
+
+    conn._remove_session(2)
+
+    assert conn._sessions == {1: kept}
+
+
+def test_connection_config_rejects_invalid_idle_timeout() -> None:
+    with pytest.raises(ValueError, match="idle_timeout must be greater than 0"):
+        ConnectionConfig(host="localhost", idle_timeout=0)
+
+
+@pytest.mark.parametrize(
+    ("idle_timeout", "advertised"),
+    [
+        pytest.param(2.5, 1250, id="half_the_threshold_in_ms"),
+        pytest.param(None, None, id="disabled"),
+    ],
+)
+async def test_connection_open_advertises_idle_timeout(
+    idle_timeout: float | None,
+    advertised: int | None,
+) -> None:
+    connection = AmqpConnection(ConnectionConfig(host="h", idle_timeout=idle_timeout))
+    transport = FakeTransport(
+        protocol_headers=[AMQP_HEADER],
+        frames=[(0, OpenFrame(container_id="remote"))],
+    )
+
+    with patch.object(connection, "_transport", transport):
+        await connection._do_amqp_open()
+
+    sent = transport.sent_frames[0][1]
+    assert isinstance(sent, OpenFrame)
+    assert sent.idle_timeout == advertised
+
+
+async def test_connection_open_rejects_max_frame_size_below_spec_minimum() -> None:
+    connection = AmqpConnection(ConnectionConfig(host="h"))
+    transport = FakeTransport(
+        protocol_headers=[AMQP_HEADER],
+        frames=[(0, OpenFrame(container_id="remote", max_frame_size=511))],
+    )
+
+    with (
+        patch.object(connection, "_transport", transport),
+        pytest.raises(ProtocolError, match="max-frame-size 511 is below the spec minimum of 512"),
+    ):
+        await connection._do_amqp_open()
+
+
+@pytest.mark.parametrize(
+    ("username", "password", "expected"),
+    [
+        pytest.param("u", "p", "PLAIN", id="credentials_win_over_tls"),
+        pytest.param("u", None, "EXTERNAL", id="no_password_uses_certificate"),
+    ],
+)
+async def test_connection_sasl_mechanism_choice_with_tls(
+    username: str,
+    password: str | None,
+    expected: str,
+) -> None:
+    connection = AmqpConnection(
+        ConnectionConfig(
+            host="h",
+            username=username,
+            password=password,
+            ssl_context=ssl.create_default_context(),
+        ),
+    )
+    transport = FakeTransport(protocol_headers=[], frames=[(0, SASLOutcome(code=0))])
+
+    with patch.object(connection, "_transport", transport):
+        await connection._sasl_authenticate(["EXTERNAL", "PLAIN"])
+
+    sasl_init = transport.sent_frames[0][1]
+    assert isinstance(sasl_init, SASLInit)
+    assert sasl_init.mechanism == expected
+
+
+async def test_connection_read_loop_closes_silent_peer_after_idle_timeout() -> None:
+    connection = AmqpConnection(ConnectionConfig(host="h", idle_timeout=0.01))
+    connection._state_machine._state = ConnectionState.OPENED
+
+    with (
+        patch.object(
+            connection._transport,
+            "read_frame",
+            new_callable=AsyncMock,
+            side_effect=IdleTimeoutError("silent"),
+        ),
+        patch.object(
+            connection._transport,
+            "send_performative",
+            new_callable=AsyncMock,
+        ) as send,
+        patch.object(connection._transport, "close", new_callable=AsyncMock) as close_transport,
+        patch.object(connection, "_handle_unexpected_close", new_callable=AsyncMock),
+    ):
+        await connection._read_loop()
+
+    send.assert_awaited_once()
+    close = send.call_args.args[1]
+    assert isinstance(close, CloseFrame)
+    assert close.error is not None
+    assert close.error.condition == "amqp:resource-limit-exceeded"
+    close_transport.assert_awaited_once()
+    assert connection.state == ConnectionState.ERROR
+
+
+def test_connection_passes_idle_timeout_to_transport() -> None:
+    connection = AmqpConnection(ConnectionConfig(host="h", idle_timeout=4.0))
+
+    assert connection._transport._config.idle_timeout == 4.0
+
+
+async def test_connection_idle_timeout_on_stopping_connection_sends_nothing() -> None:
+    connection = AmqpConnection(ConnectionConfig(host="h", idle_timeout=0.01))
+    connection._state_machine._state = ConnectionState.ERROR
+    connection._stop_event.set()
+
+    with (
+        patch.object(
+            connection._transport,
+            "send_performative",
+            new_callable=AsyncMock,
+        ) as send,
+        patch.object(connection._transport, "close", new_callable=AsyncMock),
+    ):
+        await connection._handle_idle_timeout()
+
+    send.assert_not_awaited()
+    assert connection.state == ConnectionState.ERROR
+
+
+@pytest.mark.parametrize("subscribe", ["none", "global", "specific"])
+async def test_connection_frame_events_reach_handlers_and_metrics(subscribe: str) -> None:
+    connection = AmqpConnection(ConnectionConfig(host="example.com"))
+    seen: list[ConnectionEvent] = []
+
+    def record(event_data: EventData) -> None:
+        seen.append(event_data.event)
+
+    if subscribe == "global":
+        connection.events.on_all(record)
+    elif subscribe == "specific":
+        connection.events.on(ConnectionEvent.FRAME_SENT, record)
+        connection.events.on(ConnectionEvent.FRAME_RECEIVED, record)
+
+    with patch.object(connection, "_transport", FakeTransport(protocol_headers=[], frames=[])):
+        _set_connection_open(connection)
+        await connection.send_performative(0, OpenFrame(container_id="local"))
+        await connection._handle_performative(0, OpenFrame(container_id="remote"))
+
+    # Metrics count every frame whether or not anything else listens to frame events.
+    metrics = connection.metrics.metrics
+    assert metrics.frames_sent == 1
+    assert metrics.frames_received == 1
+    assert metrics.last_frame_sent_at is not None
+    assert metrics.last_frame_received_at is not None
+    frame_events = [
+        e for e in seen if e in {ConnectionEvent.FRAME_SENT, ConnectionEvent.FRAME_RECEIVED}
+    ]
+    expected: list[ConnectionEvent] = (
+        [] if subscribe == "none" else [ConnectionEvent.FRAME_SENT, ConnectionEvent.FRAME_RECEIVED]
+    )
+    assert frame_events == expected
+
+
+async def test_connection_frames_are_not_counted_once_metrics_are_unsubscribed() -> None:
+    connection = AmqpConnection(ConnectionConfig(host="example.com"))
+    connection.events.off_all(connection.metrics.handle_event)
+
+    with patch.object(connection, "_transport", FakeTransport(protocol_headers=[], frames=[])):
+        _set_connection_open(connection)
+        await connection.send_performative(0, OpenFrame(container_id="local"))
+        await connection._handle_performative(0, OpenFrame(container_id="remote"))
+
+    assert connection.metrics.metrics.frames_sent == 0
+    assert connection.metrics.metrics.frames_received == 0

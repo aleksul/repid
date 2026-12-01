@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any
 
 from repid.connections.abc import MessageAction
 
+from .constants import CONTENT_TYPE_ATTRIBUTE, REPLY_TO_ATTRIBUTE, TRANSPORT_ATTRIBUTES
 from .control_batcher import OperationInProgressOnCancellation, PubsubControlBatcher
 from .proto import PubsubMessage
 
@@ -32,6 +33,7 @@ class PubsubReceivedMessage:
         channel_name: str,
         server: PubsubServer,
         stream_ack_deadline_seconds: int,
+        flow_controlled: bool = False,
     ) -> None:
         self._raw_message = raw_message
         self._ack_id = ack_id
@@ -45,6 +47,8 @@ class PubsubReceivedMessage:
         self._pending_deadline: asyncio.Future[None] | None = None
         self._stream_ack_deadline_seconds = stream_ack_deadline_seconds
         self._keep_alive_interval = stream_ack_deadline_seconds / 3
+        # Under flow control Pub/Sub sends no more messages until settlements land.
+        self._urgent_settlement = flow_controlled
 
     @property
     def payload(self) -> bytes:
@@ -53,16 +57,20 @@ class PubsubReceivedMessage:
     @property
     def headers(self) -> dict[str, str] | None:
         if self._raw_message.attributes:
-            return dict(self._raw_message.attributes)
+            return {
+                key: value
+                for key, value in self._raw_message.attributes.items()
+                if key not in TRANSPORT_ATTRIBUTES
+            }
         return None
 
     @property
     def content_type(self) -> str | None:
-        return self._raw_message.attributes.get("content_type")
+        return self._raw_message.attributes.get(CONTENT_TYPE_ATTRIBUTE)
 
     @property
     def reply_to(self) -> str | None:
-        return self._raw_message.attributes.get("reply_to")
+        return self._raw_message.attributes.get(REPLY_TO_ATTRIBUTE)
 
     @property
     def channel(self) -> str:
@@ -107,7 +115,11 @@ class PubsubReceivedMessage:
             return
         await self._settle(
             MessageAction.acked,
-            lambda: self._batcher.add_ack(self._subscription_path, self._ack_id),
+            lambda: self._batcher.add_ack(
+                self._subscription_path,
+                self._ack_id,
+                urgent=self._urgent_settlement,
+            ),
         )
 
     async def nack(self) -> None:
@@ -131,6 +143,7 @@ class PubsubReceivedMessage:
                     self._subscription_path,
                     self._ack_id,
                     seconds,
+                    urgent=self._urgent_settlement,
                 ),
             )
 

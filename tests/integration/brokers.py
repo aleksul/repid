@@ -104,6 +104,9 @@ BROKERS = {
     ),
 }
 INTEGRATION_TARGETS = (*BROKERS, "asyncapi")
+# Every broker provisions these for the cross-broker contract tests.
+CONTRACT_CHANNELS = ("contract", "contract_reply")
+CONTRACT_DLQ = "repid_contract_dlq"
 
 
 def _docker(*args: str, timeout: int = 30, stderr: int | None = None) -> str:
@@ -162,7 +165,7 @@ async def _prepare_broker(target: str, broker: BrokerContainer) -> None:
 
 
 def _prepare_activemq(broker: BrokerContainer) -> None:
-    for queue in ("default", "another", "my_queue"):
+    for queue in ("default", "another", "my_queue", *CONTRACT_CHANNELS):
         broker.exec(
             "/var/lib/artemis-instance/bin/artemis",
             "queue",
@@ -197,7 +200,7 @@ async def _prepare_pubsub(address: str) -> None:
                 request_serializer=Subscription.serialize,
             )
         )
-        for channel_name in ("default", "another"):
+        for channel_name in ("default", "another", *CONTRACT_CHANNELS):
             resource_name = f"projects/my-project/topics/{channel_name}"
             await create_topic(Topic(name=resource_name))
             await create_subscription(
@@ -221,6 +224,9 @@ async def _prepare_kafka(address: str) -> None:
         "test_reply_channel",
         "test_reply_dest_channel",
         "test_close_channel",
+        "test_callback_exception_channel",
+        *CONTRACT_CHANNELS,
+        CONTRACT_DLQ,
     )
     while True:
         admin = AIOKafkaAdminClient(bootstrap_servers=address, request_timeout_ms=5000)
@@ -248,6 +254,8 @@ async def _prepare_nats(address: str) -> None:
         "test_nack_channel_stream": ["test_nack_channel"],
         "test_nack_channel_stream_2": ["test_nack_channel_2"],
         "repid_test_nack_channel_dlq_stream": ["repid_test_nack_channel_dlq"],
+        "contract_stream": list(CONTRACT_CHANNELS),
+        "contract_dlq_stream": [CONTRACT_DLQ],
     }
     client = await nats.connect(f"nats://{address}", allow_reconnect=False)
     try:
@@ -272,6 +280,8 @@ async def _prepare_sqs(address: str) -> None:
         "another",
         "other_channel",
         "wrong",
+        *CONTRACT_CHANNELS,
+        CONTRACT_DLQ,
     )
     session = aiobotocore.session.get_session()
     async with session.create_client(

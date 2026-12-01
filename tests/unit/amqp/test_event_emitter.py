@@ -135,3 +135,53 @@ async def test_event_data_with_details() -> None:
     assert new_data.details["host"] == "localhost"
     assert new_data.details["port"] == 5672
     assert new_data.event == ConnectionEvent.CONNECTED
+
+
+def test_event_emitter_off_ignores_unregistered_handlers() -> None:
+    emitter = EventEmitter()
+    called: list[EventData] = []
+
+    def handler(data: EventData) -> None:
+        called.append(data)
+
+    def other(data: EventData) -> None:  # noqa: ARG001
+        raise AssertionError("never registered")
+
+    emitter.on(ConnectionEvent.CONNECTED, handler)
+    emitter.on_all(handler)
+    emitter.off(ConnectionEvent.CONNECTED, other)
+    emitter.off_all(other)
+    emitter.emit_sync(EventData(ConnectionEvent.CONNECTED))
+
+    assert len(called) == 2
+
+
+async def test_event_emitter_has_handlers_besides() -> None:
+    emitter = EventEmitter()
+
+    def first(_event_data: EventData) -> None:
+        return None
+
+    def second(_event_data: EventData) -> None:
+        return None
+
+    assert not emitter.has_handlers_besides(ConnectionEvent.FRAME_SENT, first)
+
+    emitter.on_all(first)
+    assert not emitter.has_handlers_besides(ConnectionEvent.FRAME_SENT, first)
+    assert emitter.has_handlers_besides(ConnectionEvent.FRAME_SENT, second)
+
+    emitter.on(ConnectionEvent.FRAME_SENT, first)
+    assert emitter.has_handlers_besides(ConnectionEvent.FRAME_SENT, first)
+    assert not emitter.has_handlers_besides(ConnectionEvent.FRAME_RECEIVED, first)
+
+
+def test_event_emitter_handles_all() -> None:
+    emitter = EventEmitter()
+
+    def handler(_event_data: EventData) -> None:
+        return None
+
+    assert not emitter.handles_all(handler)
+    emitter.on_all(handler)
+    assert emitter.handles_all(handler)

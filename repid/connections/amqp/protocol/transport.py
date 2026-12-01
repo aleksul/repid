@@ -22,9 +22,9 @@ from dataclasses import dataclass
 from types import TracebackType
 from typing import TYPE_CHECKING, Self
 
-from repid.connections.amqp._uamqp._decode import bytes_to_performative
+from repid.connections.amqp._uamqp._decode import frame_body_to_performative
 from repid.connections.amqp._uamqp._encode import performative_to_bytes
-from repid.connections.amqp._uamqp.performatives import Performative
+from repid.connections.amqp._uamqp.performatives import FlowFrame, Performative
 
 if TYPE_CHECKING:
     from .events import EventEmitter
@@ -40,6 +40,8 @@ TLS_HEADER = b"AMQP\x02\x01\x00\x00"
 FRAME_HEADER_SIZE = 8
 MIN_FRAME_SIZE = 512
 MIN_DOFF = 2
+# Frames sent in one event-loop cycle are written together, up to this many bytes.
+COALESCE_LIMIT = 64 * 1024
 
 
 # =============================================================================
@@ -59,8 +61,16 @@ class ConnectionTimeoutError(TransportError):
     """Raised when connection times out."""
 
 
+class IdleTimeoutError(TransportError):
+    """No data arrived from the peer within the idle timeout."""
+
+
 class FrameError(TransportError):
     """Raised when frame parsing fails."""
+
+
+# Largest piece of a frame body read at once, so slow but steady peers count as active.
+_READ_CHUNK_SIZE = 64 * 1024
 
 
 # =============================================================================
@@ -81,6 +91,8 @@ class TransportConfig:
     tcp_keepalive_interval: int = 10  # Seconds between probes
     tcp_keepalive_count: int = 6  # Number of failed probes before disconnect
     read_buffer_size: int = 65536
+    # Seconds a frame read may wait without receiving any data; None waits forever.
+    idle_timeout: float | None = None
 
 
 # =============================================================================
@@ -218,6 +230,16 @@ class AmqpTransport:
         self._write_lock = asyncio.Lock()
         self._read_lock = asyncio.Lock()
         self._events: EventEmitter | None = None
+        # Frames waiting to be written at the end of the current event-loop cycle.
+        self._pending: list[bytes] = []
+        self._pending_size = 0
+        self._pending_writer: asyncio.StreamWriter | None = None
+        self._flush_handle: asyncio.Handle | None = None
+        # Idle detection for reads: the read waiting for data and when it started waiting.
+        self._idle_reader: asyncio.Task[object] | None = None
+        self._idle_read_started = 0.0
+        self._idle_watchdog: asyncio.TimerHandle | None = None
+        self._idle_expired = False
 
     @property
     def is_connected(self) -> bool:
@@ -281,7 +303,7 @@ class AmqpTransport:
             ) from exc
 
         # Configure TCP keepalive
-        if self._config.tcp_keepalive and self._writer:
+        if self._config.tcp_keepalive:
             self._configure_keepalive()
 
         self._metrics.connect_time_ms = (time.monotonic() - start_time) * 1000
@@ -346,6 +368,14 @@ class AmqpTransport:
 
     async def close(self) -> None:
         """Close the transport connection."""
+        self._flush_pending()
+        self._pending_writer = None
+        if self._flush_handle is not None:
+            self._flush_handle.cancel()
+            self._flush_handle = None
+        if self._idle_watchdog is not None:
+            self._idle_watchdog.cancel()
+            self._idle_watchdog = None
         if self._writer:
             self._writer.close()
             with contextlib.suppress(Exception):
@@ -391,6 +421,8 @@ class AmqpTransport:
             raise ConnectionClosedError("Not connected")
 
         async with self._write_lock:
+            # Frames queued earlier must reach the wire first.
+            self._flush_pending()
             self._writer.write(data)
             await self._writer.drain()
             self._metrics.bytes_sent += len(data)
@@ -441,7 +473,7 @@ class AmqpTransport:
 
             # Read header first
             try:
-                header_data = await self._reader.readexactly(8)
+                header_data = await self._read_while_active(self._reader, 8)
             except asyncio.IncompleteReadError:
                 raise ConnectionClosedError("Connection closed by server") from None
 
@@ -466,7 +498,7 @@ class AmqpTransport:
             body_size = size - FRAME_HEADER_SIZE
             if body_size > 0:
                 try:
-                    payload = await self._reader.readexactly(body_size)
+                    payload = await self._read_while_active(self._reader, body_size)
                 except asyncio.IncompleteReadError:
                     raise ConnectionClosedError("Connection closed mid-frame") from None
 
@@ -474,9 +506,10 @@ class AmqpTransport:
             else:
                 payload = b""
 
-            # Decode performative
-            full_frame = header_data + payload
-            performative = bytes_to_performative(full_frame)
+            # Decode performative: the body starts after the extended header, if any.
+            performative = frame_body_to_performative(
+                memoryview(payload)[body_start - FRAME_HEADER_SIZE :],
+            )
 
             if frame_type == 0 and performative.FRAME_TYPE != b"\x00":
                 raise FrameError("SASL performative received in AMQP frame")
@@ -487,6 +520,76 @@ class AmqpTransport:
             self._metrics.last_read_time = time.monotonic()
 
             return channel, performative
+
+    async def _read_while_active(self, reader: asyncio.StreamReader, n: int) -> bytes:
+        """
+        Read exactly n bytes, failing only if no data arrives for a whole idle timeout.
+
+        A large frame trickling in keeps the connection alive, because the timeout applies to
+        each chunk. readexactly consumes nothing until it completes, so a timeout loses no data.
+
+        Raises:
+            IdleTimeoutError: If a chunk does not arrive within the idle timeout
+        """
+        idle_timeout = self._config.idle_timeout
+        if idle_timeout is None:
+            return await reader.readexactly(n)
+        if n <= _READ_CHUNK_SIZE:
+            return await self._read_chunk(reader, n, idle_timeout)
+        chunks: list[bytes] = []
+        remaining = n
+        while remaining:
+            chunk = await self._read_chunk(reader, min(_READ_CHUNK_SIZE, remaining), idle_timeout)
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        return b"".join(chunks)
+
+    async def _read_chunk(
+        self,
+        reader: asyncio.StreamReader,
+        n: int,
+        idle_timeout: float,
+    ) -> bytes:
+        # One watchdog timer serves every read: arming a timer per read costs more than
+        # the read itself when the data is already buffered.
+        loop = asyncio.get_running_loop()
+        task = asyncio.current_task()
+        if task is None:
+            # The watchdog cancels the reading task; without one it could never fire.
+            raise RuntimeError("Idle timeout should be used inside a task")
+        self._idle_read_started = loop.time()
+        self._idle_reader = task
+        if self._idle_watchdog is None:
+            self._idle_watchdog = loop.call_at(
+                self._idle_read_started + idle_timeout,
+                self._check_idle,
+                idle_timeout,
+            )
+        try:
+            return await reader.readexactly(n)
+        except asyncio.CancelledError:
+            if self._idle_expired:
+                self._idle_expired = False
+                # Raise the timeout only if nothing else canceled the read meanwhile.
+                if task.uncancel() == 0:
+                    raise IdleTimeoutError(f"No data received for {idle_timeout}s") from None
+            raise
+        finally:
+            self._idle_reader = None
+
+    def _check_idle(self, idle_timeout: float) -> None:
+        self._idle_watchdog = None
+        reader = self._idle_reader
+        if reader is None:
+            # No read is waiting; the next read arms the watchdog again.
+            return
+        deadline = self._idle_read_started + idle_timeout
+        loop = asyncio.get_running_loop()
+        if loop.time() >= deadline:
+            self._idle_expired = True
+            reader.cancel()
+        else:
+            self._idle_watchdog = loop.call_at(deadline, self._check_idle, idle_timeout)
 
     async def send_performative(
         self,
@@ -511,12 +614,50 @@ class AmqpTransport:
             if writer is None or writer is not self._writer:
                 raise ConnectionClosedError("Not connected")
 
-            writer.write(frame_bytes)
+            self._queue_frame(writer, frame_bytes)
+            # FLOW grants credit the peer may be waiting for, so it is not held back.
+            if isinstance(performative, FlowFrame) or self._pending_size >= COALESCE_LIMIT:
+                self._flush_pending()
             await writer.drain()
 
             self._metrics.bytes_sent += len(frame_bytes)
             self._metrics.frames_sent += 1
             self._metrics.last_write_time = time.monotonic()
+
+    def _queue_frame(self, writer: asyncio.StreamWriter, frame_bytes: bytes) -> None:
+        """Write a frame, batching it with the frames that follow in this event-loop cycle.
+
+        Writing each frame on its own costs a system call per frame. The first frame of
+        a cycle is written at once, so a lone frame is not delayed; the frames sent after
+        it in the same cycle, such as the settlements of many deliveries, are written
+        together when the cycle ends. Code that blocks the event loop also holds those
+        frames back until it returns.
+        """
+        if writer is not self._pending_writer:
+            self._flush_pending()
+            self._pending_writer = writer
+        if self._flush_handle is None:
+            if not writer.is_closing():
+                writer.write(frame_bytes)
+            self._flush_handle = asyncio.get_running_loop().call_soon(self._end_cycle)
+            return
+        self._pending.append(frame_bytes)
+        self._pending_size += len(frame_bytes)
+
+    def _end_cycle(self) -> None:
+        self._flush_handle = None
+        self._flush_pending()
+
+    def _flush_pending(self) -> None:
+        """Write the queued frames now."""
+        writer = self._pending_writer
+        if writer is None or not self._pending:
+            return
+        data = self._pending[0] if len(self._pending) == 1 else b"".join(self._pending)
+        self._pending.clear()
+        self._pending_size = 0
+        if not writer.is_closing():
+            writer.write(data)
 
     # -------------------------------------------------------------------------
     # Context Manager

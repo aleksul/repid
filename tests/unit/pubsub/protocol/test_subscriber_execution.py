@@ -13,6 +13,7 @@ from repid.connections.pubsub.protocol import (
 )
 from repid.connections.pubsub.protocol import subscriber as sub_module
 from tests.intake import CallbackIntake, callback_intake
+from tests.waiting import wait_until
 
 
 def _make_subscriber(**overrides: Any) -> sub_module.PubsubSubscriber:
@@ -126,7 +127,7 @@ async def test_run_streaming_pull_logic() -> None:
 
     task = asyncio.create_task(subscriber._run_streaming_pull(config))
 
-    await asyncio.sleep(0.1)
+    await wait_until(lambda: captured_iterator is not None)
 
     assert captured_iterator is not None
     gen = captured_iterator
@@ -134,7 +135,7 @@ async def test_run_streaming_pull_logic() -> None:
     req1 = await anext(gen)
     assert req1.subscription == "sub1"
 
-    await asyncio.sleep(0.1)
+    await wait_until(lambda: intake.submitted)
 
     (submitted,) = intake.submitted
     assert submitted.payload == b"data"

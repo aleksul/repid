@@ -43,7 +43,7 @@ class RecordingWriter(FakeStreamWriter):
     writes: list[bytes] = field(default_factory=list)
 
     @override
-    def write(self, data: bytes) -> None:
+    def write(self, data: bytes | bytearray | memoryview) -> None:
         self.writes.append(bytes(data))
         FakeStreamWriter.write(self, data)
 

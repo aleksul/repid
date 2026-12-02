@@ -398,7 +398,7 @@ async def test_stale_reclaim_retries_completed_unsettled_delivery(
             ack_attempts += 1
             if first_result == "ack_failure" and ack_attempts == 1:
                 raise RedisConnectionError("Transient ack failure")
-            return cast("int", await original_ack(name, groupname, *ids))
+            return await original_ack(name, groupname, *ids)
 
         stream = server.stream_name_for(channel)
         await client.xadd(stream, {b"payload": b"retry"})

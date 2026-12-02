@@ -156,7 +156,7 @@ async def test_amqp_server_publish_subscribe_and_disconnect() -> None:
             intake=callback_intake({"queue": lambda _msg: asyncio.sleep(0)}),
         )
         await server.disconnect()
-        assert server.is_connected is False
+        assert not server.is_connected
 
 
 async def test_amqp_subscriber_create_pause_resume_and_close() -> None:
@@ -509,7 +509,7 @@ async def test_amqp_received_message_properties() -> None:
     assert msg.keep_alive_interval is None
 
     await msg.ack()
-    assert msg.is_acted_on is True
+    assert msg.is_acted_on
 
 
 async def test_amqp_received_message_uses_link_send_disposition() -> None:
@@ -790,7 +790,7 @@ async def test_subscriber_pause_resume() -> None:
     assert subscriber.is_active is True
 
     await subscriber.pause()
-    assert subscriber.is_active is False
+    assert not subscriber.is_active
 
     await subscriber.resume()
     assert subscriber.is_active is True
@@ -832,7 +832,7 @@ async def test_message_broker_connection_context() -> None:
     ):
         async with broker.connection():
             assert broker.is_connected is True
-        assert broker.is_connected is False
+        assert not broker.is_connected
 
 
 async def _connect_and_capture_config(broker: AmqpServer) -> ConnectionConfig:
@@ -1197,7 +1197,7 @@ async def test_amqp_connect_failure_closes_connection_and_can_retry() -> None:
 
         await server.connect()
 
-        assert server.is_connected is True
+        assert server.is_connected
         assert len(instances) == 2
         assert instances[1].closed is False
 

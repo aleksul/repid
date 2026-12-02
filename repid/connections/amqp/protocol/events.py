@@ -352,6 +352,8 @@ class MetricsCollector:
                         self._metrics.connection_state = state
                 case ConnectionEvent.DISCONNECTED:
                     self._metrics.connected_at = None
+                case _:
+                    pass
 
     def record_frame_sent(self, timestamp: float, size: int = 0) -> None:
         """Count a sent frame, as a FRAME_SENT event would."""

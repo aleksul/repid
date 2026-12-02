@@ -212,10 +212,10 @@ async def test_test_client_reply_queues_new_message_and_error_handling() -> None
             payload=b"",
             headers={"topic": "dummy_actor"},
         )
-        assert processed is False
+        assert not processed
         # processing of the original message has queued a reply message, process it now
         await client.process_next()
-        assert processed is True
+        assert processed
 
 
 async def test_test_client_actor_exception() -> None:

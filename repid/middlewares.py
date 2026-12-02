@@ -68,7 +68,7 @@ def _compile_actor_middleware_pipeline(
         next_fn: _ActorCall = last
 
         for mw in reversed(mws):
-            prev = next_fn
+            prev: _ActorCall = next_fn
 
             async def layer(
                 msg: ReceivedMessageT,
@@ -118,7 +118,10 @@ def _compile_producer_middleware_pipeline(
         )
 
         for mw in reversed(mws):
-            prev = next_fn
+            prev: Callable[
+                [str, MessageData, dict[str, Any] | None],
+                Coroutine[Any, Any, Any],
+            ] = next_fn
 
             async def layer(
                 channel: str,

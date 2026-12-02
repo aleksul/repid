@@ -28,7 +28,7 @@ class _RepidJSONEncoder(json.JSONEncoder):
         if is_installed("pydantic") and isinstance(obj, BaseModel):
             if is_installed("pydantic", ">=2.0.0,<3.0.0"):
                 return obj.model_dump(mode="json")
-            return obj.dict()  # pragma: no cover
+            return obj.dict()  # pragma: no cover  # pyrefly: ignore[deprecated]
         # Let the base class default method raise the TypeError
         return json.JSONEncoder.default(self, obj)  # pragma: no cover
 

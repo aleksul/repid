@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import AsyncIterator, Callable, Mapping, Sequence
+from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, Any, cast
 
@@ -194,7 +194,7 @@ class KafkaServer(ServerT):
             logger.info("server.disconnect")
 
     @asynccontextmanager
-    async def connection(self) -> AsyncIterator[KafkaServer]:
+    async def connection(self) -> AsyncGenerator[KafkaServer, None]:
         await self.connect()
         try:
             yield self

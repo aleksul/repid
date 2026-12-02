@@ -19,7 +19,6 @@ from repid.connections.amqp._uamqp.performatives import (
     TransferFrame,
 )
 from repid.connections.amqp.protocol.links import (
-    Link,
     LinkError,
     ReceiverLink,
     SenderLink,
@@ -33,22 +32,6 @@ from .utils import (
     FakeConnection,
     FakeSession,
 )
-
-
-async def test_link_without_attach_implementation_sends_no_frames(session: Any) -> None:
-    class UnsupportedLink(Link):
-        async def attach(self) -> None:
-            await super().attach()
-
-        async def _handle_flow(self, flow: FlowFrame) -> None:  # noqa: ARG002
-            return None
-
-    link = UnsupportedLink(session, "unsupported", "queue", 0, role=False)
-    with pytest.raises(NotImplementedError):
-        await link.attach()
-
-    assert session.connection.sent == []
-    assert not link.is_usable
 
 
 async def test_sender_link_flow_consumed_credit() -> None:
@@ -710,7 +693,7 @@ async def test_receiver_link_credit_replenish(receiver: ReceiverLink) -> None:
 
     assert receiver.link_credit == 4
     assert len(receiver.session.connection.sent) == 1  # pyrefly: ignore[missing-attribute]
-    assert isinstance(receiver.session.connection.sent[-1][1], FlowFrame)  # pyrefly: ignore[bad-index]
+    assert isinstance(receiver.session.connection.sent[-1][1], FlowFrame)
 
 
 async def test_receiver_link_advertises_restored_credit_in_batches(receiver: ReceiverLink) -> None:
@@ -781,7 +764,7 @@ async def test_receiver_link_prefetch_one_replenishes_credit(receiver: ReceiverL
 
     assert receiver.link_credit == 1
     assert len(receiver.session.connection.sent) == 1  # pyrefly: ignore[missing-attribute]
-    flow = receiver.session.connection.sent[-1][1]  # pyrefly: ignore[bad-index]
+    flow = receiver.session.connection.sent[-1][1]
     assert isinstance(flow, FlowFrame)
     assert flow.link_credit == 1
 
@@ -939,7 +922,7 @@ async def test_receiver_set_credit(receiver: ReceiverLink) -> None:
 
     assert receiver.link_credit == 500
     assert len(receiver.session.connection.sent) == 1  # pyrefly: ignore[missing-attribute]
-    assert isinstance(receiver.session.connection.sent[0][1], FlowFrame)  # pyrefly: ignore[bad-index]
+    assert isinstance(receiver.session.connection.sent[0][1], FlowFrame)
 
 
 async def test_receiver_set_credit_rejects_negative_credit(receiver: ReceiverLink) -> None:

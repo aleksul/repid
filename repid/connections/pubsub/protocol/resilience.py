@@ -10,7 +10,7 @@ from __future__ import annotations
 import asyncio
 import random
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from typing import TypeVar
@@ -212,7 +212,7 @@ class ResilienceState:
 async def resilient_operation(
     state: ResilienceState,
     _operation_name: str = "operation",
-) -> AsyncIterator[None]:
+) -> AsyncGenerator[None, None]:
     """Context manager for resilient operations.
 
     Tracks success/failure and updates the resilience state.

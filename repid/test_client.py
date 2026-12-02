@@ -324,7 +324,7 @@ class TestClient:
                 await self._message_queue.put((channel, test_message))
 
         await self._producer_middleware_pipeline(_publish)(
-            channel,  # pyrefly: ignore[bad-argument-type]
+            channel,
             MessageData(
                 payload=payload,
                 headers=headers,

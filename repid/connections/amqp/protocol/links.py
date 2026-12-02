@@ -153,7 +153,7 @@ class Link(ABC):
     @abstractmethod
     async def attach(self) -> None:
         """Attach the link by sending ATTACH frame."""
-        raise NotImplementedError
+        ...
 
     async def wait_ready(self, timeout: float = 10.0) -> None:
         """
@@ -257,7 +257,7 @@ class Link(ABC):
                 await self._session.connection.send_performative(
                     self._session.channel,
                     # Part 2 §2.6.5: answer a suspending detach without closing the link.
-                    DetachFrame(handle=self._handle, closed=bool(_detach.closed)),
+                    DetachFrame(handle=self._handle, closed=_detach.closed),
                 )
 
         self._session._remove_link(self)  # pyrefly: ignore[bad-argument-type]
@@ -545,7 +545,7 @@ class SenderLink(Link):
             else:
                 self._credit_available.clear()
 
-        self._drain = bool(flow.drain)
+        self._drain = flow.drain
         if self._drain and self._pending_sends == 0:
             # Part 2 §2.6.7: with nothing to send, spend the remaining credit and report back.
             await self._complete_drain()

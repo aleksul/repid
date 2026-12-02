@@ -367,7 +367,7 @@ async def test_connect_failure_after_channel_creation_cleans_up_and_can_retry() 
 
         await server.connect()
 
-        assert server.is_connected is True
+        assert server.is_connected
         assert server._control_batcher is ok_batcher
         assert mock_batcher_cls.call_count == 2
 

@@ -92,7 +92,7 @@ class SqsReceivedMessage(ReceivedMessageT):
             try:
                 self._payload = base64.b64decode(body, validate=True)
             except (binascii.Error, ValueError):
-                self._payload = str(body).encode("utf-8", errors="replace")
+                self._payload = body.encode("utf-8", errors="replace")
 
     @property
     def payload(self) -> bytes:

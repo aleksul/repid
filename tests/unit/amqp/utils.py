@@ -120,7 +120,7 @@ class FakeStreamWriter:
     closed: bool = False
     socket: FakeSocket = field(default_factory=FakeSocket)
 
-    def write(self, data: bytes) -> None:
+    def write(self, data: bytes | bytearray | memoryview) -> None:
         self.data.extend(data)
 
     async def drain(self) -> None:

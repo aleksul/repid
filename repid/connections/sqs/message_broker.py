@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import base64
 import logging
-from collections.abc import AsyncIterator, Callable, Mapping, Sequence
+from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, Any
 
@@ -184,7 +184,7 @@ class SqsServer(ServerT):
             logger.info("server.disconnect")
 
     @asynccontextmanager
-    async def connection(self) -> AsyncIterator[SqsServer]:
+    async def connection(self) -> AsyncGenerator[SqsServer, None]:
         await self.connect()
         try:
             yield self

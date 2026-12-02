@@ -88,7 +88,6 @@ def _encode_boolean(
 
 
 def _require_unsigned(value: int, max_value: int, name: str) -> int:
-    value = int(value)
     if value < 0 or value > max_value:
         raise ValueError(f"{name} value must be 0-{max_value}")
     return value
@@ -230,7 +229,6 @@ def _encode_byte(
     :param byte value: The byte to encode.
     :param bool with_constructor: Whether to include the constructor byte.
     """
-    value = int(value)
     try:
         output.extend(_construct(ConstructorBytes.byte, with_constructor))
         output.extend(struct.pack(">b", value))
@@ -251,7 +249,6 @@ def _encode_short(
     :param int value: The short to encode.
     :param bool with_constructor: Whether to include the constructor byte.
     """
-    value = int(value)
     try:
         output.extend(_construct(ConstructorBytes.short, with_constructor))
         output.extend(struct.pack(">h", value))
@@ -274,7 +271,6 @@ def _encode_int(
     :param bool with_constructor: Whether to include the constructor byte.
     :param bool use_smallest: Whether to use the smallest possible encoding.
     """
-    value = int(value)
     try:
         if use_smallest and (-128 <= value <= 127):  # noqa: PLR2004
             output.extend(_construct(ConstructorBytes.int_small, with_constructor))
@@ -367,7 +363,6 @@ def _encode_timestamp(
     if isinstance(value, datetime):
         value = int((calendar.timegm(value.utctimetuple()) * 1000) + (value.microsecond / 1000))
 
-    value = int(value)
     output.extend(_construct(ConstructorBytes.timestamp, with_constructor))
     output.extend(struct.pack(">q", value))
 
@@ -396,7 +391,6 @@ def _encode_char(
         if len(value) != 1:
             raise ValueError("Char value must be a single Unicode character")
         value = ord(value)
-    value = int(value)
     if value < 0 or value > MAX_UNICODE_CODE_POINT:
         raise ValueError("Char code point out of range")
     output.extend(_construct(b"\x73", with_constructor))
@@ -542,7 +536,7 @@ def _encode_symbol(
     elif any(byte > MAX_ASCII_BYTE for byte in value):
         raise UnicodeEncodeError(
             "ascii",
-            bytes(value).decode("latin1"),
+            value.decode("latin1"),
             0,
             1,
             "ordinal not in range(128)",
@@ -1060,7 +1054,7 @@ def _performative_layout(
 ) -> tuple[bytes, Callable[[EncodableT], tuple[Any, ...]], tuple[_FieldEncoder, ...]]:
     """Return the encoded descriptor, a field reader and the field encoders of a composite."""
     descriptor = bytearray(b"\x00")
-    _encode_ulong(descriptor, cast(int, performative_type.CODE))
+    _encode_ulong(descriptor, performative_type.CODE)
     cached_fields = _get_performative_fields(performative_type)
     names = [name for name, _ in cached_fields]
     match len(names):

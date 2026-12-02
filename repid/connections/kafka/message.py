@@ -70,7 +70,7 @@ class KafkaReceivedMessage(ReceivedMessageT):
 
     @property
     def channel(self) -> str:
-        return str(self._channel)
+        return self._channel
 
     @property
     def action(self) -> MessageAction | None:

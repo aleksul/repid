@@ -355,7 +355,7 @@ async def test_sqs_server_connection_state(sqs_connection: ServerT) -> None:
 
     assert server.is_connected is False
     async with server.connection():
-        assert server.is_connected is True
+        assert server.is_connected
 
         # Publish on a queue no other test consumes: this test never settles
         # the message, so it would otherwise redeliver forever in a shared
@@ -931,7 +931,7 @@ async def test_subscriber_resume_sets_active_and_restarts() -> None:
 
         await subscriber.resume()
 
-    assert subscriber._active is True
+    assert subscriber._active
     assert subscriber._paused_event.is_set() is True
     assert called["started"] is True
 

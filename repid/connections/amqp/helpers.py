@@ -83,7 +83,8 @@ class AmqpReceivedMessage:
         if self._headers:
             result = {}
             for k, v in self._headers.items():
-                key = k.decode() if isinstance(k, bytes) else str(k)
+                # The decoder does not enforce annotations, so coerce whatever the peer sent.
+                key = k.decode() if isinstance(k, bytes) else str(k)  # pyrefly: ignore[unnecessary-type-conversion]
                 value = v.decode() if isinstance(v, bytes) else str(v)
                 result[key] = value
             return result
@@ -98,7 +99,8 @@ class AmqpReceivedMessage:
             return None
         if isinstance(content_type, bytes):
             return content_type.decode()
-        return str(content_type)
+        # The decoder does not enforce annotations, so coerce whatever the peer sent.
+        return str(content_type)  # pyrefly: ignore[unnecessary-type-conversion]
 
     @property
     def reply_to(self) -> str | None:
@@ -107,7 +109,8 @@ class AmqpReceivedMessage:
         reply_to = self._properties.reply_to
         if isinstance(reply_to, bytes):
             return reply_to.decode()
-        return str(reply_to)
+        # The decoder does not enforce annotations, so coerce whatever the peer sent.
+        return str(reply_to)  # pyrefly: ignore[unnecessary-type-conversion]
 
     @property
     def channel(self) -> str:

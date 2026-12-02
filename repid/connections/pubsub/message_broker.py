@@ -531,7 +531,7 @@ class PubsubServer:
     ) -> dict[str, str] | None:
         attributes: dict[str, str] = {}
         if message.headers is not None:
-            attributes.update({str(k): str(v) for k, v in message.headers.items()})
+            attributes.update(message.headers)
         if message.content_type is not None:
             attributes.setdefault(CONTENT_TYPE_ATTRIBUTE, message.content_type)
         if message.reply_to is not None:

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager, suppress
 from functools import partial
 from typing import TYPE_CHECKING, Any, cast
@@ -606,7 +606,7 @@ class NatsServer(ServerT):
             logger.info("server.disconnect", extra={"host": self.host})
 
     @asynccontextmanager
-    async def connection(self) -> AsyncIterator[ServerT]:
+    async def connection(self) -> AsyncGenerator[ServerT, None]:
         await self.connect()
         try:
             yield self
@@ -646,7 +646,7 @@ class NatsServer(ServerT):
                 await self._nc.publish(
                     channel,
                     message.payload,
-                    reply=cast(str, reply_to),
+                    reply=reply_to,
                     headers=headers,
                 )
             logger.debug("channel.publish.core", extra={"channel": channel})
